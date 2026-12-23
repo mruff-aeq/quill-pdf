@@ -261,6 +261,10 @@ window.__pending = null;
   }
   .obj-grp:hover { background: var(--word-dk); }
   .obj-sel.tight-b .obj-grp { bottom: 6px; }
+  /* While something is being moved: the other boxes step aside, and the place it came from is washed out. */
+  #objLayer.moving #objBoxes, #objLayer.moving .obj-member { display: none; }
+  #objLayer .obj-veil, #objLayer .obj-ghost { position: absolute; }   /* over the page canvas's own rule */
+  .obj-veil { left: 0; top: 0; opacity: .7; pointer-events: none; }
   .obj-ghost { opacity: .85; outline: 1px dashed var(--accent); }
   .et-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
   .et-tools .tb, .tb {
@@ -983,6 +987,10 @@ const { PDFDocument, StandardFonts, rgb, degrees, PDFName, PDFArray, PDFRawStrea
   PDFString, decodePDFRawStream } = PDFLib;
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
+// One worker for every document. Each object edit makes a new one, and starting
+// a worker for each cost more than reading the page.
+let pdfWorker = null;
+const openPdf = (data) => pdfjsLib.getDocument({ data, worker: pdfWorker || (pdfWorker = new pdfjsLib.PDFWorker()) });
 
 if (location.protocol === 'file:') {
   $('fileBanner').classList.remove('hidden');
@@ -1094,12 +1102,21 @@ function checkpoint() {
   const snap = takeSnapshot();
   const last = undoLog.stack[undoLog.at];
   if (!last || !sameDocument(last, snap)) {
-    undoLog.stack.splice(undoLog.at + 1);
+    const dropped = undoLog.stack.splice(undoLog.at + 1);
     undoLog.stack.push(snap);
-    if (undoLog.stack.length > HISTORY_LIMIT) undoLog.stack.shift();
+    if (undoLog.stack.length > HISTORY_LIMIT) dropped.push(undoLog.stack.shift());
     undoLog.at = undoLog.stack.length - 1;
+    releaseSources(dropped);
   }
   updateHistoryButtons();
+}
+
+/** Free the documents that only these forgotten snapshots were using. */
+function releaseSources(dropped) {
+  const used = new Set([state.sources, ...undoLog.stack.map((x) => x.sources)].flatMap((m) => [...m.values()]));
+  for (const src of new Set(dropped.flatMap((x) => [...x.sources.values()]))) {
+    if (!used.has(src)) src.doc.destroy().catch(() => {});
+  }
 }
 
 function scheduleCheckpoint() {
@@ -1110,9 +1127,11 @@ function scheduleCheckpoint() {
 }
 
 function resetHistory() {
+  const dropped = undoLog.stack;
   undoLog.stack = [];
   undoLog.at = -1;
   checkpoint();
+  releaseSources(dropped);
 }
 
 async function restoreSnapshot(snap, current) {
@@ -1120,7 +1139,8 @@ async function restoreSnapshot(snap, current) {
   try {
     state.pages = structuredClone(snap.pages);
     state.sources = new Map(snap.sources);
-    state.nextSrcId = snap.nextSrcId;
+    // Source numbers are never used twice: thumbnails are remembered by them.
+    state.nextSrcId = Math.max(state.nextSrcId, snap.nextSrcId);
     state.current = Math.max(0, Math.min(current, state.pages.length - 1));
     state.selected.clear();
     state.activeAnno = null;
@@ -1136,7 +1156,11 @@ async function restoreSnapshot(snap, current) {
 
 /** Undo (-1) or redo (+1), keeping the text box being typed into open if it survives. */
 async function stepHistory(dir) {
-  if (undoLog.stepping || undoLog.restoring || objState.busy) return;
+  if (gestureActive) return;
+  // A nudge still being tapped in has not been applied yet: undo just drops it.
+  if (dir < 0 && dropNudge()) return;
+  await objIdle();
+  if (undoLog.stepping || undoLog.restoring) return;
   const open = editor && editor.a;
   const page = state.current;
   closeTextEditor();
@@ -1180,7 +1204,7 @@ async function loadFiles(fileList, { replace }) {
       let bytes = new Uint8Array(await file.arrayBuffer());
       prog(0.08, `Opening ${file.name}…`);
       // pdf.js takes ownership of the buffer it is given, so hand it a copy.
-      const task = pdfjsLib.getDocument({ data: bytes.slice() });
+      const task = openPdf(bytes.slice());
       task.onProgress = ({ loaded, total }) => { if (total) prog(0.08 + 0.22 * (loaded / total)); };
       let doc = await task.promise;
       // An owner-locked file is decrypted for pdf-lib now, and a form's fields are
@@ -1193,7 +1217,7 @@ async function loadFiles(fileList, { replace }) {
           libDoc = await openLibDoc(bytes);
           if (flattenWidgets(libDoc)) {
             bytes = await libDoc.save({ useObjectStreams: false });
-            doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+            doc = await openPdf(bytes.slice()).promise;
           }
         }
       } catch (err) {
@@ -1296,6 +1320,13 @@ function drainThumbs() {
     .finally(() => { thumbBusy = false; drainThumbs(); });
 }
 
+/** Repaint one page's thumbnail; the old picture stays up until the new one is ready. */
+function refreshThumb(item) {
+  const div = $('thumbs').children[state.pages.indexOf(item)];
+  const canvas = div && div.querySelector('canvas');
+  if (canvas) observeThumb(canvas, item); else renderThumbs();
+}
+
 function observeThumb(canvas, item) {
   if (thumbCache.has(thumbKey(item))) { paintThumb(canvas, item); return; }
   if (!thumbObserver) {
@@ -1385,6 +1416,26 @@ async function renderThumbs() {
 }
 
 let renderToken = 0;
+let textDue = false;      // the page on screen has not had its text looked for yet
+let textWork = null;
+
+/** Find the page's text and tables if that was put off when it was drawn. */
+function textReady() {
+  if (!textDue) return Promise.resolve();
+  return textWork || (textWork = (async () => {
+    while (textDue && state.pages.length) {
+      const token = renderToken;
+      const item = state.pages[state.current];
+      const page = await getPdfPage(item);
+      await buildTextLayer(page, item);
+      if (token !== renderToken) { if (textDue) await new Promise((done) => setTimeout(done, 30)); continue; }
+      detectTables();
+      buildBlocks();
+      textDue = false;
+      drawTextHotspots();
+    }
+  })().finally(() => { textWork = null; }));
+}
 
 /** Backing-store scale for the page canvas: the screen's ratio, capped so a
  *  400% zoom on a 3× phone cannot allocate a gigantic bitmap. */
@@ -1401,7 +1452,7 @@ function pageDpr(cssW, cssH) {
  * yields is a colour that really exists on the rendered page.
  */
 function pageSampler() {
-  const real = $('pageCanvas');
+  const real = pageBitmap.canvas;
   const { w, h, dpr } = state.canvasCss || { w: real.width, h: real.height, dpr: 1 };
   const rctx = real.getContext('2d', { willReadFrequently: true });
   if (dpr === 1) return rctx;
@@ -1452,7 +1503,8 @@ function keepPageBitmap(canvas, vp0, vpRot) {
   const c = pageBitmap.canvas || (pageBitmap.canvas = document.createElement('canvas'));
   c.width = canvas.width;
   c.height = canvas.height;
-  c.getContext('2d').drawImage(canvas, 0, 0);
+  // Kept where the samplers can read it quickly, which they do thousands of times a page.
+  c.getContext('2d', { willReadFrequently: true }).drawImage(canvas, 0, 0);
   pageBitmap.vp0 = vp0;
   pageBitmap.vpRot = vpRot;
   pageBitmap.key = '';
@@ -1520,6 +1572,8 @@ function eraseCoveredText() {
 async function renderPage() {
   if (!state.pages.length) return;
   closeTextEditor();
+  if (objState.cancel) objState.cancel();   // a drag cannot outlive the page or zoom it began on
+  flushNudge();   // while the objects it moves are still the ones on screen
   const token = ++renderToken;
 
   const item = state.pages[state.current];
@@ -1531,30 +1585,46 @@ async function renderPage() {
   // high-density (phone) screens, while everything else keeps working in CSS
   // pixels: the canvas is displayed at the viewport size and pixel sampling
   // goes through pageSampler(), which maps CSS px onto the bitmap.
-  const canvas = $('pageCanvas');
+  // It is drawn off screen and swapped in whole, so the page never blinks.
   const cssW = Math.round(vp.width), cssH = Math.round(vp.height);
   const dpr = pageDpr(cssW, cssH);
-  canvas.width = Math.round(vp.width * dpr);
-  canvas.height = Math.round(vp.height * dpr);
-  canvas.style.width = cssW + 'px';
-  canvas.style.height = cssH + 'px';
-  state.canvasCss = { w: cssW, h: cssH, dpr };
-  state.pageWidth = page.getViewport({ scale: 1, rotation: 0 }).width;
-  state.pageHeight = page.getViewport({ scale: 1, rotation: 0 }).height;
-  $('stage').style.width = cssW + 'px';
-  $('stage').style.height = cssH + 'px';
-
-  const renderCtx = canvas.getContext('2d');
+  const fresh = document.createElement('canvas');
+  fresh.width = Math.round(vp.width * dpr);
+  fresh.height = Math.round(vp.height * dpr);
+  const renderCtx = fresh.getContext('2d');
   renderCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
   await page.render({ canvasContext: renderCtx, viewport: vp }).promise;
   if (token !== renderToken) return;
-  keepPageBitmap(canvas, page.getViewport({ scale: 1, rotation: 0 }), vp);
 
-  await buildTextLayer(page, item);
-  if (token !== renderToken) return;
+  const canvas = $('pageCanvas');
+  canvas.width = fresh.width;
+  canvas.height = fresh.height;
+  canvas.style.width = cssW + 'px';
+  canvas.style.height = cssH + 'px';
+  canvas.getContext('2d').drawImage(fresh, 0, 0);
+  state.canvasCss = { w: cssW, h: cssH, dpr };
+  const flat = page.getViewport({ scale: 1, rotation: 0 });
+  state.pageWidth = flat.width;
+  state.pageHeight = flat.height;
+  $('stage').style.width = cssW + 'px';
+  $('stage').style.height = cssH + 'px';
+  keepPageBitmap(fresh, flat, vp);
+  if (objState.settle) objState.settle();   // the page now shows what the preview stood in for
+  fresh.width = fresh.height = 0;   // free it now rather than when it is collected
 
-  detectTables();
-  buildBlocks();
+  // Finding the text and tables takes longer than drawing the page, and Edit
+  // object needs neither, so there it waits until something asks (textReady).
+  textDue = state.objMode && !item.annos.some((a) => a.kind === 'edit');
+  if (textDue) {
+    state.lines = [];
+    state.tables = [];
+    state.blocks = [];
+  } else {
+    await buildTextLayer(page, item);
+    if (token !== renderToken) return;
+    detectTables();
+    buildBlocks();
+  }
   applyTextLayerTransform(page, item);
   drawTextHotspots();
   drawLayer();
@@ -1568,8 +1638,9 @@ async function renderPage() {
   document.title = `${named.name} - Quill PDF`;
   setStatus(`${src.name} · ` +
     `${Math.round(vp.width / state.zoom)}×${Math.round(vp.height / state.zoom)} pt · ` +
-    `rotation ${item.rotation}° · ${state.blocks.length} text block(s) · ` +
-    `${state.tables.length} table(s) · ${item.annos.length} edit(s) on this page`);
+    `rotation ${item.rotation}° · ` +
+    (textDue ? '' : `${state.blocks.length} text block(s) · ${state.tables.length} table(s) · `) +
+    `${item.annos.length} edit(s) on this page`);
 }
 
 /* ---------- Existing text: extraction, grouping, styling ----------
@@ -3115,14 +3186,14 @@ async function bakeDocument() {
   try {
     const gone = new Map();
     const bytes = await buildPdf(state.pages, gone);
-    const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+    const doc = await openPdf(bytes.slice()).promise;
     const name = state.sources.get(state.pages[0].srcId).name;
 
+    const srcId = state.nextSrcId++;
     state.sources.clear();
-    state.sources.set(0, { bytes, doc, name });
-    state.nextSrcId = 1;
+    state.sources.set(srcId, { bytes, doc, name });
     state.pages = state.pages.map((p, i) => ({
-      srcId: 0, srcIndex: i, rotation: p.rotation, annos: [],
+      srcId, srcIndex: i, rotation: p.rotation, annos: [],
       // Deleted text cannot come back; only what was merely covered is remembered.
       retired: (p.retired || []).filter((r) => !(gone.get(p) || []).includes(r)).map((r) => ({ ...r, baked: true })),
       ruled: p.ruled ? [...p.ruled] : [],
@@ -4062,6 +4133,7 @@ function fitSize(text, maxW, baseSize, styleObj) {
  * rest are placed in rotated viewport space directly. Items on a layer below
  * the page go into #under, beneath the page bitmap; the others into #layer. */
 const annoEls = new WeakMap();
+const annoImgs = new WeakMap();
 const IN_TEXT_SPACE = new Set(['edit', 'draw', 'cover', 'line']);
 
 function drawLayer() {
@@ -4102,8 +4174,14 @@ function drawLayer() {
     } else if (a.kind === 'image') {
       el.style.width = (a.w * z) + 'px';
       el.style.height = (a.h * z) + 'px';
-      const img = new Image();
-      img.src = a.dataUrl;
+      // Reuse the picture: a new one is blank until decoded, which flickers mid-drag.
+      let img = annoImgs.get(a);
+      if (!img || img.dataset.of !== String(a.dataUrl.length) || img.src !== a.dataUrl) {
+        img = new Image();
+        img.src = a.dataUrl;
+        img.dataset.of = String(a.dataUrl.length);
+        annoImgs.set(a, img);
+      }
       el.appendChild(img);
     } else if (a.kind === 'rect') {
       el.style.width = (a.w * z) + 'px';
@@ -5062,7 +5140,7 @@ async function insertBlankPage() {
   const pdf = await PDFDocument.create();
   pdf.addPage([vp.width, vp.height]);
   const bytes = await pdf.save();
-  const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+  const doc = await openPdf(bytes.slice()).promise;
   const srcId = state.nextSrcId++;
   state.sources.set(srcId, { bytes, doc, name: 'Blank page', blank: true });
   state.pages.splice(state.current + 1, 0, { srcId, srcIndex: 0, rotation: 0, annos: [], retired: [], ruled: [] });
@@ -5339,6 +5417,7 @@ function hexToRgb(hex) {
  * text was deleted rather than covered.
  */
 async function buildPdf(pageItems, gone) {
+  await objIdle();   // a change still being applied belongs in the file
   const out = await PDFDocument.create();
   const fontCache = new Map();
   out.registerFontkit(fontkit);
@@ -6899,12 +6978,16 @@ function rewriteContent(src, scan, edits) {
  */
 state.objMode = false;
 const objState = {
-  key: '', text: '', scan: null, list: [], views: null,
+  item: null, src: null, index: -1,   // the page the objects below were read from
+  text: '', scan: null, list: [], views: null,
   sel: null,        // { native } or { group, id } — a single added item is selected through state.activeAnno
   groupOf: new Map(),   // page object or added item → group id, for what is grouped without saying so itself
   loose: new Map(),     // group id → remembered parts that are not on the page as objects right now
   marquee: false,
-  hover: null, busy: false, want: null, nudge: null,
+  hover: null, want: null, nudge: null,
+  settle: null,              // clears the preview of the change being applied
+  busy: false, work: null,   // a change being applied, and the promise of its end
+  cancel: null,              // stops the drag under way
 };
 const OBJ_KIND_LABEL = { text: 'Text', path: 'Shape', image: 'Image', form: 'Graphic' };
 const ANNO_KIND_LABEL = { text: 'Text', rect: 'Box', image: 'Image', edit: 'Text box', draw: 'Text' };
@@ -6925,16 +7008,21 @@ const WHITE_FILL = /^(1 g|1 1 1 rg|0 0 0 0 k|1 sc|1 1 1 sc)$/;
 async function refreshObjects() {
   if (!state.objMode || !state.pages.length) return;
   const item = state.pages[state.current];
+  const stale = () => !state.objMode || state.pages[state.current] !== item;
+  const src = state.sources.get(item.srcId), index = item.srcIndex;
   const page = await getPdfPage(item);
+  if (stale()) return;
+  if (!src.libDoc) {
+    try { src.libDoc = await openLibDoc(src.bytes); } catch (err) { console.warn('Could not read the page objects', err); }
+    if (stale() || state.sources.get(item.srcId) !== src) return;
+  }
+  objState.item = item;
   objState.views = {
     vp0: page.getViewport({ scale: 1, rotation: 0 }),
     vp1: page.getViewport({ scale: 1, rotation: item.rotation }),
   };
-  const key = `${item.srcId}:${item.srcIndex}`;
-  if (objState.key !== key) {
-    const src = state.sources.get(item.srcId);
+  if (objState.src !== src || objState.index !== index) {
     try {
-      if (!src.libDoc) src.libDoc = await openLibDoc(src.bytes);
       objState.text = readPageContent(src.libDoc, item.srcIndex);
       objState.scan = scanContent(objState.text, pageResources(src.libDoc, item.srcIndex));
     } catch (err) {
@@ -6942,7 +7030,8 @@ async function refreshObjects() {
       objState.text = '';
       objState.scan = { objects: [], endDepth: 0 };
     }
-    objState.key = key;
+    objState.src = src;
+    objState.index = index;
   }
   const { vp0, vp1 } = objState.views;
   const pageArea = vp1.width * vp1.height;
@@ -6960,13 +7049,50 @@ async function refreshObjects() {
   resolveGroups(item);
   if (objState.sel && objState.sel.native && !objState.list.includes(objState.sel.native)) objState.sel = null;
   if (objState.want) {
-    const { parts, annos, id } = objState.want;
+    const { parts, annos, id, of } = objState.want;
     objState.want = null;
     const found = [...new Set(matchParts(parts, objState.list, parts.length + annos.length > 1 ? 3 : 20).flat())];
-    objState.sel = groupTarget([...found.map((o) => ({ native: o })), ...annos.map((a) => ({ anno: a }))], id);
+    if (of === item) objState.sel = groupTarget([...found.map((o) => ({ native: o })), ...annos.map((a) => ({ anno: a }))], id);
   }
   drawObjBoxes();
   drawObjFrame();
+}
+
+/* ----- Taking turns -----
+ * A change to the page's own objects takes a moment to apply. What the user
+ * does meanwhile waits its turn instead of being ignored.
+ */
+function flushNudge() {
+  const n = objState.nudge;
+  if (!n) return;
+  clearTimeout(n.timer);
+  objState.nudge = null;
+  n.held.commit();
+}
+
+function dropNudge() {
+  const n = objState.nudge;
+  if (!n) return false;
+  clearTimeout(n.timer);
+  objState.nudge = null;
+  n.held.drop();
+  return true;
+}
+
+/** Resolves once no change is pending or being applied. */
+async function objIdle() {
+  flushNudge();
+  while (objState.busy) await objState.work;
+}
+
+/** If a change is under way, do `fn` after it and return true. */
+function afterObjWork(fn) {
+  if (!objState.busy && !objState.nudge) {
+    if (undoLog.timer) checkpoint();   // the change before this one is its own undo step
+    return false;
+  }
+  objIdle().then(() => { if (state.objMode) fn(); });
+  return true;
 }
 
 /* ----- Groups ----- */
@@ -7061,7 +7187,8 @@ const newGroupId = () => {
 /** Make the selected things one group. Groups among them are taken in whole. */
 function groupSelection() {
   const sel = currentObjSel();
-  if (!sel || !sel.group || sel.id || objState.busy) return;
+  if (afterObjWork(groupSelection)) return;
+  if (!sel || !sel.group || sel.id) return;
   const id = newGroupId();
   for (const old of new Set(sel.group.map(groupIdOf).filter(Boolean))) {
     const parts = objState.loose.get(old);
@@ -7074,7 +7201,8 @@ function groupSelection() {
 /** Take the selected group apart; its members stay selected. */
 function ungroupSelection() {
   const sel = currentObjSel();
-  if (!sel || !sel.id || objState.busy) return;
+  if (afterObjWork(ungroupSelection)) return;
+  if (!sel || !sel.id) return;
   objState.loose.delete(sel.id);
   sel.group.forEach((t) => { objState.groupOf.delete(t.native || t.anno); if (t.anno) delete t.anno.group; });
   groupsChanged({ group: sel.group, id: null }, `Ungrouped ${sel.group.length} objects.`);
@@ -7182,8 +7310,10 @@ function annoFrame(a) {
   return { x: b.x, y: b.y, w: b.w, h: b.h, rot: a.rot || 0 };
 }
 
-function annoHit(a, x, y, tol) {
-  const f = annoFrame(a);
+const annoHit = (a, x, y, tol) => frameHas(annoFrame(a), x, y, tol);
+
+/** Whether a point lies in a frame, which may be turned. */
+function frameHas(f, x, y, tol) {
   const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
   const t = -f.rot * Math.PI / 180;
   const lx = cx + (x - cx) * Math.cos(t) - (y - cy) * Math.sin(t);
@@ -7193,7 +7323,7 @@ function annoHit(a, x, y, tol) {
 
 /** Everything under a point, topmost first: items in front, the page's objects, items behind. */
 function objHits(x, y) {
-  if (!objState.views) return [];
+  if (!objPageReady()) return [];
   const tol = 3 / state.zoom;
   const annos = stackingOrder(state.pages[state.current].annos).filter((a) => LAYERABLE.has(a.kind)).reverse();
   const hitAnnos = annos.filter((a) => annoHit(a, x, y, tol));
@@ -7207,7 +7337,11 @@ function objHits(x, y) {
   return hits.filter((t, i) => hits.findIndex((h) => sameObjTarget(h, t)) === i);
 }
 
+/** Whether the objects held are those of the page now current, not of one being left or not read yet. */
+const objPageReady = () => !!objState.views && objState.item === state.pages[state.current];
+
 function currentObjSel() {
+  if (!objPageReady()) return null;
   const s = objState.sel;
   if (s && s.native && objState.list.includes(s.native)) return s;
   if (s && s.id) {
@@ -7299,7 +7433,7 @@ function drawObjBoxes() {
     host.prepend(boxes);
   }
   boxes.textContent = '';
-  if (!state.objMode || !objState.views || !state.pages.length) return;
+  if (!state.objMode || !objPageReady()) return;
   const frag = document.createDocumentFragment();
   const add = (f, cls) => {
     const b = document.createElement('div');
@@ -7322,18 +7456,23 @@ function drawObjBoxes() {
 const OBJ_ROTATABLE = new Set([...ROTATABLE, 'edit']);
 const canRotate = (t) => !!t && membersOf(t).every((m) => m.native || OBJ_ROTATABLE.has(m.anno.kind));
 
+function drawObjHover(sel = currentObjSel()) {
+  const host = $('objLayer');
+  host.querySelectorAll('.obj-hover').forEach((el) => el.remove());
+  if (!objState.hover || !objPageReady() || sameObjTarget(objState.hover, sel)) return;
+  const h = document.createElement('div');
+  h.className = 'obj-hover';
+  placeBox(h, objFrameOf(objState.hover));
+  $('objBoxes').after(h);
+}
+
 function drawObjFrame() {
   const host = $('objLayer');
   host.querySelectorAll('.obj-hover, .obj-sel, .obj-member').forEach((el) => el.remove());
   updateObjBar();
-  if (!state.objMode || !objState.views) return;
+  if (!state.objMode || !objPageReady()) return;
   const sel = currentObjSel();
-  if (objState.hover && !sameObjTarget(objState.hover, sel)) {
-    const h = document.createElement('div');
-    h.className = 'obj-hover';
-    placeBox(h, objFrameOf(objState.hover));
-    host.appendChild(h);
-  }
+  drawObjHover(sel);
   if (!sel) return;
   // Before they are grouped, show which things the frame has taken.
   if (sel.group && !sel.id) {
@@ -7447,7 +7586,7 @@ function updateObjBar() {
     b.id = id;
     b.innerHTML = html;
     b.title = title;
-    b.disabled = objState.busy || !!disabled;
+    b.disabled = !!disabled;
     b.onclick = fn;
     tools.appendChild(b);
     return b;
@@ -7479,8 +7618,9 @@ function updateObjBar() {
 }
 
 function deleteObjSel() {
+  if (afterObjWork(deleteObjSel)) return;
   const sel = currentObjSel();
-  if (!sel || objState.busy) return;
+  if (!sel) return;
   if (sel.native) { commitObjectEdit(sel.native, { del: true }); return; }
   if (sel.group) {
     const item = state.pages[state.current];
@@ -7539,6 +7679,24 @@ function objGhost(objs) {
   return c;
 }
 
+/** Wash out the places the objects are leaving, so a drag does not look like a copy. */
+function objVeil(objs) {
+  const set = new Set(objs), z = state.zoom, { vp1 } = objState.views;
+  const c = document.createElement('canvas');
+  c.className = 'obj-veil';
+  c.width = Math.ceil(vp1.width * z);
+  c.height = Math.ceil(vp1.height * z);
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#fff';
+  for (const o of objs) {
+    // A border or background around things that stay would wash those out too.
+    if (o.kind === 'path' && objState.list.some((q) => !set.has(q) && boxInside(q.box, o.box, 0))) continue;
+    ctx.fillRect(o.vr.x * z - 1, o.vr.y * z - 1, o.vr.w * z + 2, o.vr.h * z + 2);
+  }
+  $('objBoxes').after(c);
+  return c;
+}
+
 const ANNO_GEOMETRY = ['x', 'y', 'w', 'h', 'size', 'bl', 'hang', 'paraGap', 'markerW', 'rot'];
 
 /** Move an added item by the view-space change Mv, which turns by `deg` and scales by `k`. */
@@ -7560,10 +7718,19 @@ function transformAnno(a, Mv, k = 1, deg = 0) {
  * drop() puts everything back, commit() makes the last shown change real.
  */
 function liftObj(t) {
+  if (undoLog.timer && !gestureActive) checkpoint();
   const natives = nativesOf(t), annos = annosOf(t);
   const frame0 = objFrameOf(t), z = state.zoom;
   const saved = annos.map((a) => ANNO_GEOMETRY.map((p) => a[p]));
+  const veil = natives.length ? objVeil(natives) : null;
   const ghost = natives.length ? objGhost(natives) : null;
+  $('objLayer').classList.add('moving');
+  const settle = () => {
+    if (ghost) { ghost.remove(); veil.remove(); }
+    $('objLayer').classList.remove('moving');
+  };
+  // Straight moves of upright items only need their elements shifted.
+  const shiftable = annos.every((a) => !IN_TEXT_SPACE.has(a.kind));
   let Mv = null;
   const restore = () => annos.forEach((a, i) => ANNO_GEOMETRY.forEach((p, j) => {
     if (saved[i][j] === undefined) delete a[p]; else a[p] = saved[i][j];
@@ -7574,21 +7741,26 @@ function liftObj(t) {
       if (annos.length) {
         restore();
         annos.forEach((a) => transformAnno(a, M, k, deg));
-        drawLayer();
+        if (shiftable && k === 1 && !deg) {
+          annos.forEach((a) => {
+            const el = annoEls.get(a);
+            if (el) { el.style.left = (a.x * z) + 'px'; el.style.top = (a.y * z) + 'px'; }
+          });
+        } else drawLayer();
       }
       if (ghost) ghost.style.transform = `matrix(${M[0]}, ${M[1]}, ${M[2]}, ${M[3]}, ${M[4] * z}, ${M[5] * z})`;
-      $('objLayer').querySelectorAll('.obj-member').forEach((el) => el.remove());
       const frame = $('objLayer').querySelector('.obj-sel');
       if (frame) placeBox(frame, movedFrame(frame0, M));
     },
     drop() {
-      if (ghost) ghost.remove();
+      settle();
       restore();
       if (annos.length) drawLayer();
       drawObjFrame();
     },
     commit() {
-      if (natives.length) { commitObjectEdit(natives, { M: viewToUser(Mv) }, ghost, { sel: t, fail: restore }); return; }
+      if (natives.length) { commitObjectEdit(natives, { M: viewToUser(Mv) }, settle, { sel: t, fail: restore }); return; }
+      settle();
       drawLayer();
       drawTextHotspots();
     },
@@ -7616,9 +7788,15 @@ function trackObjPointer(e, onMove, onEnd) {
   if (undoLog.timer) checkpoint();
   gestureActive = true;
   const id = e.pointerId;
-  const move = (ev) => { if (ev.pointerId === id) onMove(ev.clientX - e.clientX, ev.clientY - e.clientY, ev); };
+  const move = (ev) => {
+    if (ev.pointerId !== id) return;
+    // The button came up where the page could not see it.
+    if (ev.pointerType === 'mouse' && !ev.buttons) { finish(ev); return; }
+    onMove(ev.clientX - e.clientX, ev.clientY - e.clientY, ev);
+  };
   const finish = (ev) => {
     if (ev.pointerId !== id) return;
+    objState.cancel = null;
     window.removeEventListener('pointermove', move);
     window.removeEventListener('pointerup', finish);
     window.removeEventListener('pointercancel', finish);
@@ -7626,6 +7804,7 @@ function trackObjPointer(e, onMove, onEnd) {
     gestureActive = false;
     onEnd(ev.type === 'pointercancel', ev);
   };
+  objState.cancel = () => finish({ pointerId: id, type: 'pointercancel' });
   window.addEventListener('pointermove', move);
   window.addEventListener('pointerup', finish);
   window.addEventListener('pointercancel', finish);
@@ -7661,7 +7840,7 @@ function startLiftDrag(e, t, onClick) {
 
 /** The ✥ grip: move whatever is selected. */
 function startObjMove(e, sel) {
-  if (!sel || e.button !== 0 || objState.busy) return;
+  if (e.button !== 0 || pressAfterWork(e, (ev) => startObjMove(ev, currentObjSel())) || !sel) return;
   e.preventDefault();
   e.stopPropagation();
   if (!sel.anno) { startLiftDrag(e, sel); return; }
@@ -7671,7 +7850,7 @@ function startObjMove(e, sel) {
 
 /** The round handle: turn the selection about its centre. */
 function startObjRotate(e, sel) {
-  if (!sel || e.button !== 0 || objState.busy) return;
+  if (e.button !== 0 || pressAfterWork(e, (ev) => startObjRotate(ev, currentObjSel())) || !sel) return;
   e.preventDefault();
   e.stopPropagation();
   if (sel.anno) { startRotate(e, sel.anno); followAnnoGesture(); return; }
@@ -7706,8 +7885,9 @@ function startObjRotate(e, sel) {
 
 /** The ⟲ ⟳ buttons. */
 function rotateObjBy(deg) {
+  if (afterObjWork(() => rotateObjBy(deg))) return;
   const sel = currentObjSel();
-  if (!canRotate(sel) || objState.busy) return;
+  if (!canRotate(sel)) return;
   if (sel.anno) {
     const a = sel.anno;
     if (a.kind === 'edit') a.rot = normDeg((a.rot || 0) + deg);
@@ -7728,7 +7908,7 @@ function rotateObjBy(deg) {
  * proportions.
  */
 function startObjResize(e, sel, corner) {
-  if (!sel || e.button !== 0 || objState.busy) return;
+  if (e.button !== 0 || pressAfterWork(e, (ev) => startObjResize(ev, currentObjSel(), corner)) || !sel) return;
   e.preventDefault();
   e.stopPropagation();
   if (sel.anno) { startResize(e, sel.anno, corner); followAnnoGesture(); return; }
@@ -7776,53 +7956,72 @@ function movedBox(o, M) {
 
 /**
  * Rewrite the current page with the same change made to one or more of its
- * objects, and show the result. `sel` is what to select afterwards (the
+ * objects, and show the result. `settle` clears the preview away, `sel` is what to select afterwards (the
  * objects, unless told otherwise), `id` the group that copies go into, and
  * `fail` undoes what the caller changed besides if the rewrite fails.
  */
-async function commitObjectEdit(objs, edit, ghost, { sel, id = null, fail } = {}) {
-  objs = [].concat(objs);
-  if (objState.busy) { if (ghost) ghost.remove(); if (fail) fail(); return; }
+function commitObjectEdit(objs, edit, settle, opts = {}) {
+  if (objState.busy) {   // callers wait their turn, so this is only a safeguard
+    if (settle) settle();
+    if (opts.fail) opts.fail();
+    return objState.work;
+  }
   objState.busy = true;
-  updateObjBar();
-  const item = state.pages[state.current];
-  const src = state.sources.get(item.srcId);
+  objState.settle = settle || null;
+  return (objState.work = applyObjectEdit([].concat(objs), edit, opts).finally(() => {
+    objState.busy = false;
+    if (objState.settle) objState.settle();
+    objState.settle = null;
+    drawObjFrame();
+    scheduleCheckpoint();
+  }));
+}
+
+async function applyObjectEdit(objs, edit, { sel, id = null, fail }) {
+  const { item, src, index } = objState;
+  const shown = () => state.pages[state.current] === item;
   setStatus(edit.del ? 'Deleting…' : edit.copy ? 'Duplicating…' : edit.how ? { front: 'Bringing to front…', back: 'Sending to back…', forward: 'Bringing forward…', backward: 'Sending backward…' }[edit.how] : 'Moving…');
   try {
+    // Everything read from objState comes first: the user may turn the page while this runs.
     const next = rewriteContent(objState.text, objState.scan, objs.map((obj) => ({ obj, ...edit })));
-    const out = await PDFDocument.create();
-    const [pg] = await out.copyPages(src.libDoc, [item.srcIndex]);
-    out.addPage(pg);
-    pg.node.set(PDFName.of('Contents'), out.context.register(out.context.flateStream(latin1ToBytes(next))));
-    const bytes = await out.save();
-    const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
-    const srcId = state.nextSrcId++;
-    state.sources.set(srcId, { bytes, doc, name: src.name, blank: src.blank, libDoc: out });
-    // Read off where everything lands before the page is replaced.
     const moving = new Set(objs);
     const part = (o) => ({ kind: o.kind, box: edit.M && moving.has(o) ? movedBox(o, edit.M) : o.box });
     const groups = groupRecords((o) => (!moving.has(o) || edit.copy ? o.box : edit.del ? null : part(o).box)) || [];
     if (edit.copy && id) groups.push({ id, parts: objs.map(part) });
-    item.groups = groups.length ? groups : undefined;
-    item.srcId = srcId;
-    item.srcIndex = 0;
-    objState.sel = null;
-    objState.want = edit.del ? null : {
+    const want = edit.del ? null : {
       parts: (edit.copy || !sel ? objs : nativesOf(sel)).map(part),
       annos: sel ? annosOf(sel) : [],
       id: edit.copy ? id : (sel && sel.id) || null,
+      of: item,
     };
-    await renderPage();
-    renderThumbs();
+
+    const out = await PDFDocument.create();
+    const [pg] = await out.copyPages(src.libDoc, [index]);
+    out.addPage(pg);
+    pg.node.set(PDFName.of('Contents'), out.context.register(out.context.flateStream(latin1ToBytes(next))));
+    const bytes = await out.save();
+    const doc = await openPdf(bytes.slice()).promise;
+    if (!state.pages.includes(item)) { doc.destroy(); return; }   // the page is gone
+
+    const oldId = item.srcId, srcId = state.nextSrcId++;
+    const fresh = { bytes, doc, name: src.name, blank: src.blank, libDoc: out };
+    item.groups = groups.length ? groups : undefined;
+    item.srcId = srcId;
+    item.srcIndex = 0;
+    // The new source takes the old one's place unless other pages still need that; undo has its own list.
+    const spare = !state.pages.some((p) => p.srcId === oldId);
+    const sources = new Map([...state.sources].map(([k, v]) => (spare && k === oldId ? [srcId, fresh] : [k, v])));
+    state.sources = sources.set(srcId, fresh);
+    if (shown()) {
+      objState.sel = null;
+      objState.want = state.objMode ? want : null;
+      await renderPage();
+    }
+    refreshThumb(item);
   } catch (err) {
     console.error(err);
     if (fail) { fail(); drawLayer(); drawTextHotspots(); }
     alert('Could not change that object: ' + err.message);
-  } finally {
-    objState.busy = false;
-    if (ghost) ghost.remove();
-    drawObjFrame();
-    scheduleCheckpoint();
   }
 }
 
@@ -7832,14 +8031,42 @@ function objPoint(e) {
 }
 
 $('objLayer').addEventListener('pointerdown', (e) => {
-  if (!state.objMode || e.button !== 0 || objState.busy) return;
+  if (!state.objMode || e.button !== 0 || gestureActive || !objPageReady()) return;
   if (e.target.closest('.handle, .rot-handle, .move-handle, .obj-del')) return;
   e.stopPropagation();
+  if (!pressAfterWork(e, objPress)) objPress(e);
+});
+
+/**
+ * A press made while a change is being applied: `press` takes it up as soon as
+ * that is done, if the button is still down. Returns false when nothing is in the way.
+ */
+function pressAfterWork(e, press) {
+  if (!objState.busy && !objState.nudge) return false;
+  if (e.pointerType === 'mouse') e.preventDefault();
+  e.stopPropagation();
+  let up = false;
+  const release = (ev) => { if (ev.pointerId === e.pointerId) up = true; };
+  window.addEventListener('pointerup', release);
+  window.addEventListener('pointercancel', release);
+  objIdle().then(() => {
+    window.removeEventListener('pointerup', release);
+    window.removeEventListener('pointercancel', release);
+    if (!state.objMode || gestureActive || !objPageReady()) return;
+    if (!up) { press(e); return; }
+    if (press !== objPress) return;   // a click on a handle does nothing
+    const p = objPoint(e), hit = objHits(p.x, p.y)[0] || null;
+    if (e.shiftKey && e.pointerType === 'mouse') { if (hit) toggleInSelection(hit); } else selectObj(hit);
+  });
+  return true;
+}
+
+function objPress(e) {
   const cur = currentObjSel();
   const p = objPoint(e);
   const hits = objHits(p.x, p.y);
   // A press inside the selection frame takes the selection, even off its ink.
-  const inFrame = cur && e.target.closest('.obj-sel');
+  const inFrame = cur && frameHas(objFrameOf(cur), p.x, p.y, 2 / state.zoom);
   if (e.shiftKey && e.pointerType === 'mouse') {
     e.preventDefault();
     if (hits[0]) toggleInSelection(hits[0]);
@@ -7875,7 +8102,7 @@ $('objLayer').addEventListener('pointerdown', (e) => {
   window.addEventListener('pointermove', follow);
   window.addEventListener('pointerup', done);
   window.addEventListener('pointercancel', done);
-});
+}
 
 $('objLayer').addEventListener('pointermove', (e) => {
   if (!state.objMode || e.buttons || gestureActive || e.pointerType !== 'mouse') return;
@@ -7884,11 +8111,11 @@ $('objLayer').addEventListener('pointermove', (e) => {
   $('objLayer').style.cursor = top && !objState.marquee ? 'move' : '';
   if (!sameObjTarget(top, objState.hover) || (!top) !== (!objState.hover)) {
     objState.hover = top;
-    drawObjFrame();
+    drawObjHover();
   }
 });
 $('objLayer').addEventListener('pointerleave', () => {
-  if (objState.hover) { objState.hover = null; drawObjFrame(); }
+  if (objState.hover) { objState.hover = null; drawObjHover(); }
 });
 
 /** Arrow keys nudge the selection by a point (ten with Shift). */
@@ -7907,10 +8134,7 @@ function nudgeObj(dx, dy) {
   n.dy += dy;
   n.held.show([1, 0, 0, 1, n.dx, n.dy]);
   clearTimeout(n.timer);
-  n.timer = setTimeout(() => {
-    objState.nudge = null;
-    n.held.commit();
-  }, 350);
+  n.timer = setTimeout(flushNudge, 350);
 }
 
 /** The added items of a group change layer together, keeping their order among themselves. */
@@ -7935,8 +8159,9 @@ function restackAnnos(items, how) {
  * order, past the things they overlap.
  */
 function restackObj(how) {
+  if (afterObjWork(() => restackObj(how))) return;
   const sel = currentObjSel();
-  if (!sel || objState.busy) return;
+  if (!sel) return;
   if (sel.anno) {
     if (reorderAnno(sel.anno, how)) { drawLayer(); drawTextHotspots(); renderSelBar(); }
     return;
@@ -7964,13 +8189,27 @@ function restackObj(how) {
 /** Keys while picking objects; true when the key was used. */
 function objKeydown(e) {
   if (!state.objMode) return false;
+  const ctrl = e.ctrlKey || e.metaKey;
+  const ours = /^(Escape|Delete|Backspace|Arrow(Left|Right|Up|Down))$/.test(e.key) || !!layerKey(e) || (ctrl && e.key.toLowerCase() === 'g');
+  if (gestureActive) {
+    // Mid-drag, Escape puts things back and every other key waits for the next chance.
+    if (e.key === 'Escape' && objState.cancel) objState.cancel();
+    if (ours) e.preventDefault();
+    return ours;
+  }
+  const arrow = e.key.startsWith('Arrow');
+  if (ours && (objState.busy || (objState.nudge && !arrow))) {
+    e.preventDefault();
+    afterObjWork(() => objKeydown(e));
+    return true;
+  }
   const sel = currentObjSel();
   if (e.key === 'Escape') {
     e.preventDefault();
     if (sel) selectObj(null); else setObjMode(false);
     return true;
   }
-  if (!sel || objState.busy) return false;
+  if (!sel) return false;
   if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'g') {
     e.preventDefault();
     if (e.shiftKey) ungroupSelection(); else groupSelection();
@@ -7999,6 +8238,7 @@ function objKeydown(e) {
 
 function setObjMode(on) {
   on = !!on && state.pages.length > 0;
+  if (!on) { if (objState.cancel) objState.cancel(); flushNudge(); }
   state.objMode = on;
   if (on) {
     if (state.editMode) setEditMode(false);
@@ -8011,8 +8251,9 @@ function setObjMode(on) {
   $('btnObj').classList.toggle('on', on);
   $('objBar').classList.toggle('hidden', !on);
   if (state.activeAnno) { state.activeAnno = null; drawLayer(); renderSelBar(); }
+  objState.want = null;
   if (on) refreshObjects();
-  else $('objLayer').textContent = '';
+  else { $('objLayer').textContent = ''; objState.views = null; objState.list = []; textReady(); }
   updateObjBar();
 }
 
@@ -8033,8 +8274,10 @@ function setEditMode(on) {
   drawTextHotspots();
 }
 
-$('btnEdit').onclick = () => {
+$('btnEdit').onclick = async () => {
   if (!requireDoc()) return;
+  await objIdle();
+  await textReady();
   if (!state.editMode && !state.lines.length) {
     alert('No selectable text was found on this page.\n\n' +
       'It is most likely a scan or an image-only PDF. Extracting text from scans needs OCR, ' +
@@ -8053,7 +8296,7 @@ $('btnExtract2').onclick = async () => {
   btn.querySelector('span').textContent = 'Extracting…';
   try {
     // Read the document as it would be saved, so edits count and old text does not.
-    const edited = await pdfjsLib.getDocument({ data: await buildPdf(state.pages) }).promise;
+    const edited = await openPdf(await buildPdf(state.pages)).promise;
     const chunks = [];
     for (let i = 0; i < state.pages.length; i++) {
       const item = state.pages[i];
@@ -8185,10 +8428,11 @@ function setClip(item, label) {
 }
 
 async function copySelection() {
+  if (state.objMode) await objIdle();
   const t = copyTarget();
   if (!t) return;
   if (t.anno) { setClip(copyOfAnno(t.anno), clipLabel(t.anno)); return; }
-  if (objState.busy) return;
+  if (!t.anno) await textReady();   // to find the font and size of the page's own text
   if (t.group) { await copyGroup(t); return; }
   const o = t.native;
   if (o.kind === 'text') {
@@ -8214,7 +8458,7 @@ async function nativesPicture(objs) {
   const [pg] = await out.copyPages(src.libDoc, [item.srcIndex]);
   out.addPage(pg);
   pg.node.set(PDFName.of('Contents'), out.context.register(out.context.flateStream(latin1ToBytes(text))));
-  const doc = await pdfjsLib.getDocument({ data: await out.save() }).promise;
+  const doc = await openPdf(await out.save()).promise;
   try {
     const page = await doc.getPage(1);
     const pad = 1;
@@ -8276,7 +8520,6 @@ function pasteGroup() {
 
 /** Duplicate a group or several picked things: the page's own objects are copied inside the page, not as pictures. */
 function duplicateGroup(t) {
-  if (objState.busy) return;
   const item = state.pages[state.current];
   const { vp1 } = objState.views;
   const f = objFrameOf(t);
@@ -8339,6 +8582,7 @@ function pasteClip() {
 
 /** Copy the selection and paste it at once, a step down and right. */
 async function duplicateSelection() {
+  if (state.objMode) await objIdle();
   const t = copyTarget();
   if (!t) return;
   if (t.group) { duplicateGroup(t); return; }
