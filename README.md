@@ -118,7 +118,7 @@ Form from government, bank, school, fields already typed? Quill paint fields int
 - **Password PDF** (need password to open) not open. PDF locked only against change — like government form — open fine, edit fine.
 - Form field not stay fillable after Quill. Field become flat text. Edit like text.
 - Edit text not re-wrap whole paragraph. Line you edit only.
-- Old text covered, not always deleted from file. Real redaction not here. Cave honest.
+- Edit text really delete old text from file. Except text cave cannot reach, like picture of text in scan: that only covered. Real redaction not here. Cave honest.
 
 ---
 

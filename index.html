@@ -1974,6 +1974,7 @@ async function buildTextLayer(page, item) {
         runs: l.runs,
         indent: l.indent || 0,
         markerW: l.markerW || 0,
+        dot: l.dot,
       };
     });
 }
@@ -2033,6 +2034,7 @@ function findDrawnBullets(lines, ctx, vp0, vpRot) {
     l.text = '• ' + l.text;
     l.w += l.x - mx;
     l.x = mx;
+    l.dot = bw;
   }
 }
 
@@ -2365,7 +2367,7 @@ function editFromBlock(b) {
     x: b.x, y: b.y, w: b.w, h: b.h,
     text: b.text,
     original: b.text,
-    lines: b.lines.map(({ x, y, w, h, text }) => ({ x, y, w, h, text })),
+    lines: b.lines.map(({ x, y, w, h, text, dot }) => ({ x, y, w, h, text, dot })),
     size: b.size,
     leading: b.leading,
     align: b.align,
@@ -3095,7 +3097,8 @@ async function bakeDocument() {
   baking = true;
   setStatus('Applying changes…');
   try {
-    const bytes = await buildPdf(state.pages);
+    const gone = new Map();
+    const bytes = await buildPdf(state.pages, gone);
     const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
     const name = state.sources.get(state.pages[0].srcId).name;
 
@@ -3104,7 +3107,8 @@ async function bakeDocument() {
     state.nextSrcId = 1;
     state.pages = state.pages.map((p, i) => ({
       srcId: 0, srcIndex: i, rotation: p.rotation, annos: [],
-      retired: p.retired ? [...p.retired] : [],
+      // Deleted text cannot come back; only what was merely covered is remembered.
+      retired: (p.retired || []).filter((r) => !(gone.get(p) || []).includes(r)).map((r) => ({ ...r, baked: true })),
       ruled: p.ruled ? [...p.ruled] : [],
       bands: p.bands ? [...p.bands] : [],
     }));
@@ -4052,7 +4056,8 @@ function drawLayer() {
   const z = state.zoom;
   eraseCoveredText();
 
-  stackingOrder(item.annos).forEach((a) => {
+  const replaced = replacedDraws(item.annos);
+  stackingOrder(item.annos.filter((a) => !replaced.has(a))).forEach((a) => {
     const layer = layerOf(a) < PAGE_LAYER ? under : above;
     const el = document.createElement('div');
     el.className = 'anno ' + a.kind + (state.activeAnno === a ? ' sel' : '');
@@ -5086,15 +5091,7 @@ function movePage(from, to) {
   renderPage();
 }
 
-/* ---------- Removing the original glyphs from the content stream ----------
- * Painting a rectangle over old text hides it but leaves it in the file, where
- * copy-paste and text extraction still find it. That is unacceptable for an
- * "edit" — so we first try to blank the actual show-text operators.
- *
- * This works when the font's bytes decode to readable text (standard and
- * WinAnsi-encoded fonts, which covers most business documents). Subset fonts
- * with custom CMaps will not match, and we fall back to the cover rectangle.
- */
+/* ---------- PDF strings ---------- */
 function decodeLiteralString(body) {
   let out = '';
   for (let i = 0; i < body.length; i++) {
@@ -5125,40 +5122,6 @@ function decodeHexString(body) {
   return out;
 }
 
-/** Locate every PDF string token in a content stream. */
-function scanStringTokens(src) {
-  const tokens = [];
-  for (let i = 0; i < src.length; i++) {
-    const c = src[i];
-    if (c === '%') {                                   // comment to end of line
-      while (i < src.length && src[i] !== '\n') i++;
-      continue;
-    }
-    if (c === '(') {
-      let depth = 1, j = i + 1;
-      while (j < src.length && depth > 0) {
-        if (src[j] === '\\') { j += 2; continue; }
-        if (src[j] === '(') depth++;
-        else if (src[j] === ')') depth--;
-        j++;
-      }
-      const body = src.slice(i + 1, j - 1);
-      tokens.push({ start: i, end: j, kind: 'lit', text: decodeLiteralString(body) });
-      i = j - 1;
-      continue;
-    }
-    if (c === '<' && src[i + 1] !== '<') {
-      const j = src.indexOf('>', i + 1);
-      if (j === -1) continue;
-      tokens.push({ start: i, end: j + 1, kind: 'hex', text: decodeHexString(src.slice(i + 1, j)) });
-      i = j;
-      continue;
-    }
-    if (c === '<' && src[i + 1] === '<') i++;          // dictionary, not a string
-  }
-  return tokens;
-}
-
 /* Simple fonts store punctuation such as bullets and dashes as single WinAnsi
  * bytes, while extracted text gives the Unicode character. */
 const WIN_ANSI = {
@@ -5167,56 +5130,6 @@ const WIN_ANSI = {
   '’': '\x92', '“': '\x93', '”': '\x94', '•': '\x95', '–': '\x96', '—': '\x97', '˜': '\x98',
   '™': '\x99', 'š': '\x9a', '›': '\x9b', 'œ': '\x9c', 'ž': '\x9e', 'Ÿ': '\x9f',
 };
-
-/**
- * Blank the tokens that spell out `target`, trying its WinAnsi byte form too.
- * Returns the rewritten stream, or null when the text could not be located.
- */
-function blankTextInStream(src, target) {
-  const direct = blankTextExact(src, target);
-  if (direct !== null) return direct;
-  const ansi = [...target].map((ch) => WIN_ANSI[ch] || ch).join('');
-  return ansi === target ? null : blankTextExact(src, ansi);
-}
-
-function blankTextExact(src, target) {
-  const wanted = target.replace(/\s+/g, '');
-  if (!wanted) return null;
-
-  const tokens = scanStringTokens(src);
-  if (!tokens.length) return null;
-
-  // Flatten all token text, remembering which token each character came from.
-  const chars = [];
-  tokens.forEach((t, ti) => {
-    for (const ch of t.text) if (!/\s/.test(ch)) chars.push({ ch, ti });
-  });
-  const flat = chars.map((c) => c.ch).join('');
-
-  const at = flat.indexOf(wanted);
-  if (at === -1) return null;
-
-  const involved = new Set();
-  for (let i = at; i < at + wanted.length; i++) involved.add(chars[i].ti);
-
-  // Only blank a token if *all* of its characters fall inside the match, so we
-  // never destroy text that merely shares an operator with our line.
-  for (const ti of involved) {
-    const owned = chars.filter((c) => c.ti === ti);
-    const inside = owned.every((c) => {
-      const idx = chars.indexOf(c);
-      return idx >= at && idx < at + wanted.length;
-    });
-    if (!inside) return null;
-  }
-
-  let out = src;
-  [...involved].sort((a, b) => b - a).forEach((ti) => {
-    const t = tokens[ti];
-    out = out.slice(0, t.start) + (t.kind === 'hex' ? '<>' : '()') + out.slice(t.end);
-  });
-  return out;
-}
 
 const bytesToLatin1 = (bytes) => {
   let s = '';
@@ -5232,63 +5145,163 @@ const latin1ToBytes = (str) => {
   return out;
 };
 
-/**
- * Try to delete each string in `targets` from the page's content stream.
- * Returns one flag per target: true when it was genuinely removed.
+/* ---------- Removing the original glyphs from the content stream ----------
+ * Painting a rectangle over old text hides it but leaves it in the file, where
+ * copy-paste and text extraction still find it, and the rectangle also cuts
+ * through table rules and shading. So the glyphs themselves are taken out.
+ *
+ * They are found by position, not by what they spell: subset fonts number
+ * their glyphs arbitrarily, and the same words can appear twice on a page. The
+ * object engine tracks where each glyph is drawn; those on an edited line are
+ * replaced by a gap of the same width, so their neighbours stay put.
  */
-function stripOriginalText(outDoc, page, targets) {
-  const removed = targets.map(() => false);
-  if (!targets.length) return removed;
+const STRIP_DEPTH = 5;   // graphics nested deeper than this are left alone
 
+/** Drop the replacement text a marked-content operator carries for its glyphs. */
+function withoutActualText(op) {
+  let out = op;
+  for (const key of ['/ActualText', '/Alt', '/E']) {
+    for (let from = 0; ;) {
+      const at = out.indexOf(key, from);
+      if (at < 0) break;
+      let i = at + key.length;
+      while (isPdfWs(out[i])) i++;
+      let end = -1;
+      if (out[i] === '(') end = skipLiteral(out, i);
+      else if (out[i] === '<' && out[i + 1] !== '<') end = out.indexOf('>', i) + 1;
+      if (end > 0) out = out.slice(0, at) + out.slice(end);
+      else from = i;
+    }
+  }
+  return out;
+}
+
+/**
+ * Take the glyphs `lineAt(x, y, x1, y1)` claims out of one content stream and
+ * the graphics it draws. `outer` maps the stream's space to the page's.
+ * Returns the new stream text, or null when nothing in it changed.
+ */
+function stripStream(ctx, src, resDict, outer, lineAt, tally, depth) {
+  const scan = scanContent(src, resourcesOf(ctx, resDict));
+  const splices = [];
+  const marked = new Set();
+  const hex = (str) => [...str].map((c) => (c.charCodeAt(0) & 255).toString(16).padStart(2, '0')).join('');
+
+  for (const show of scan.shows) {
+    const { op, g, Tm, elems } = show;
+    const k = g.size * g.Tz / 100;
+    if (!k) continue;
+    const trm = matMul(matMul(Tm, g.ctm), outer);
+    const parts = [];
+    let kept = '', gap = 0, hit = false;
+    const flushKept = () => { if (kept) parts.push(`<${hex(kept)}>`); kept = ''; };
+    const flushGap = () => { if (gap) parts.push(pdfNumStr(-gap * 1000 / k)); gap = 0; };
+    for (const el of elems) {
+      if (el.num !== undefined) { flushKept(); flushGap(); parts.push(pdfNumStr(el.num)); continue; }
+      const line = lineAt(matApply(trm, el.x0, g.Ts), matApply(trm, el.x1, g.Ts));
+      if (!line) { flushGap(); kept += el.bytes; continue; }
+      flushKept();
+      gap += el.x1 - el.x0;
+      hit = true;
+      const t = tally.get(line);
+      if (g.Tr === 3 || g.Tr === 7) t.hidden = true;
+      else t.glyphs++;
+    }
+    if (!hit) continue;
+    flushKept();
+    flushGap();
+    const lead = op.op === "'" ? 'T* '
+      : op.op === '"' ? `${pdfNumStr(g.Tw)} Tw ${pdfNumStr(g.Tc)} Tc T* ` : '';
+    splices.push({ at: op.start, end: op.end, text: `${lead}[${parts.join(' ')}] TJ` });
+    show.marks.forEach((m) => marked.add(m));
+  }
+  for (const m of marked) {
+    const before = src.slice(m.start, m.end), after = withoutActualText(before);
+    if (after !== before) splices.push({ at: m.start, end: m.end, text: after });
+  }
+
+  // Some writers wrap the page, or parts of it, in a form XObject. The changed
+  // one is saved as a copy, in case the original is drawn somewhere else too.
+  const xobjs = resDict && resDict.lookup(PDFName.of('XObject'));
+  for (const o of depth < STRIP_DEPTH && xobjs instanceof PDFLib.PDFDict ? scan.objects : []) {
+    if (o.kind !== 'form') continue;
+    const form = xobjs.lookup(PDFName.of(o.name));
+    if (!form || !form.dict) continue;
+    const own = form.dict.lookup(PDFName.of('Resources'));
+    let next = null;
+    try {
+      next = stripStream(ctx, streamText(form) || '',
+        own instanceof PDFLib.PDFDict ? own : resDict, matMul(matMul(o.matrix, o.g.ctm), outer), lineAt, tally, depth + 1);
+    } catch (err) {
+      console.warn('Could not read an embedded graphic', err);
+    }
+    if (next === null) continue;
+    const copy = ctx.flateStream(latin1ToBytes(next));
+    for (const [key, value] of form.dict.entries()) {
+      if (!['/Length', '/Filter', '/DecodeParms'].includes(key.toString())) copy.dict.set(key, value);
+    }
+    let n = 1;
+    while (xobjs.has(PDFName.of('QuillFm' + n))) n++;
+    xobjs.set(PDFName.of('QuillFm' + n), ctx.register(copy));
+    splices.push({ at: o.start, end: o.end, text: `/QuillFm${n} Do` });
+  }
+
+  if (!splices.length) return null;
+  splices.sort((p, q) => q.at - p.at);
+  let out = src;
+  for (const sp of splices) out = out.slice(0, sp.at) + sp.text + out.slice(sp.end);
+  return out;
+}
+
+/**
+ * Delete the glyphs of `lines` (rects in unrotated page space, as the text
+ * layer reports them) from a page. Returns the lines that are really gone;
+ * the others (scanned pictures of text, for instance) still need a cover.
+ */
+function stripOriginalText(outDoc, pageIndex, lines, vp0) {
+  const gone = new Set();
+  if (!lines.length) return gone;
+  const spots = lines.map((line) => {
+    const size = line.h / 1.06;
+    return { line, x0: line.x - 0.5, x1: line.x + line.w + 0.5, base: line.y + size * 0.82, tol: size * 0.35 };
+  });
+  const tally = new Map(lines.map((l) => [l, { glyphs: 0, hidden: false }]));
+  const lineAt = (from, to) => {
+    const [ax, ay] = vp0.convertToViewportPoint(...from);
+    const [bx, by] = vp0.convertToViewportPoint(...to);
+    if (Math.abs(by - ay) > 0.1 * Math.abs(bx - ax) + 0.01) return null;   // turned text is not on a line
+    const x = (ax + bx) / 2;
+    const s = spots.find((p) => x >= p.x0 && x <= p.x1 && Math.abs(ay - p.base) <= p.tol);
+    return s ? s.line : null;
+  };
+  const node = outDoc.getPage(pageIndex).node;
   const ctx = outDoc.context;
-  let contents;
   try {
-    contents = page.node.get(PDFName.of('Contents'));
-  } catch {
-    return removed;
+    const next = stripStream(ctx, readPageContent(outDoc, pageIndex), node.Resources(), MAT_I, lineAt, tally, 0);
+    if (next === null) return gone;
+    node.set(PDFName.of('Contents'), ctx.register(ctx.flateStream(latin1ToBytes(next))));
+  } catch (err) {
+    console.warn('Could not remove the original text', err);
+    return gone;
   }
-  if (!contents) return removed;
-
-  const refs = contents instanceof PDFArray ? contents.asArray() : [contents];
-
-  for (const ref of refs) {
-    let stream;
-    try {
-      stream = ctx.lookup(ref);
-    } catch {
-      continue;
-    }
-    if (!(stream instanceof PDFRawStream)) continue;
-
-    let src;
-    try {
-      src = bytesToLatin1(decodePDFRawStream(stream).decode());
-    } catch {
-      continue;
-    }
-
-    // Indexed rather than a set of strings: two lines with the same text are
-    // two separate occurrences, each needing its own removal.
-    let changed = false;
-    targets.forEach((t, i) => {
-      if (removed[i]) return;
-      const next = blankTextInStream(src, t);
-      if (next !== null) { src = next; changed = true; removed[i] = true; }
-    });
-
-    if (changed) {
-      const fresh = ctx.stream(latin1ToBytes(src));
-      const newRef = ctx.register(fresh);
-      if (contents instanceof PDFArray) {
-        const i = contents.asArray().indexOf(ref);
-        if (i >= 0) contents.set(i, newRef);
-      } else {
-        page.node.set(PDFName.of('Contents'), newRef);
-      }
-    }
+  for (const [line, t] of tally) {
+    // A drawn bullet is a shape, not a glyph, and ligatures make a few letters one.
+    const letters = line.text.replace(/\s+/g, '').length - (line.dot ? 1 : 0);
+    if (!t.hidden && t.glyphs && t.glyphs >= letters * 0.7) gone.add(line);
   }
+  return gone;
+}
 
-  return removed;
+const sameLine = (p, q) => p.x === q.x && p.y === q.y && p.text === q.text;
+
+/**
+ * Table changes redraw text as 'draw' items; editing such a line afterwards
+ * replaces that item, not something in the page. Returns the replaced items.
+ */
+function replacedDraws(annos) {
+  const lines = annos.filter((a) => a.kind === 'edit').flatMap((a) => a.lines);
+  return new Set(annos.filter((a) => a.kind === 'draw' && lines.some((l) =>
+    l.text === a.text && Math.abs(l.x - a.x) < 0.5 && Math.abs(l.y - a.y) < 0.5)));
 }
 
 /* ---------- Building the output PDF ---------- */
@@ -5303,8 +5316,11 @@ function hexToRgb(hex) {
  * rotation, giving us coordinates in the page's *unrotated* user space — which
  * is the space pdf-lib draws into. Drawing with rotate = the page rotation then
  * cancels out the viewer-applied rotation, so the item appears upright.
+ *
+ * `gone`, when given, collects per page item the retired lines whose original
+ * text was deleted rather than covered.
  */
-async function buildPdf(pageItems) {
+async function buildPdf(pageItems, gone) {
   const out = await PDFDocument.create();
   const fontCache = new Map();
   out.registerFontkit(fontkit);
@@ -5327,7 +5343,7 @@ async function buildPdf(pageItems) {
     const page = out.addPage(copied);
     page.setRotation(degrees(item.rotation));
 
-    if (!item.annos.length) continue;
+    if (!item.annos.length && !(item.retired || []).length) continue;
 
     const jsPage = await getPdfPage(item);
     const vp = jsPage.getViewport({ scale: 1, rotation: item.rotation });
@@ -5338,14 +5354,19 @@ async function buildPdf(pageItems) {
     // same orientation as the original text, so they use an unrotated viewport
     // and no extra rotation of their own.
     const vp0 = jsPage.getViewport({ scale: 1, rotation: 0 });
+    // Everything taken over by an edit box or a table change goes: the lines of
+    // the edit boxes, and the retired ones that an earlier bake did not settle.
+    const replaced = replacedDraws(item.annos);
+    const moved = (l) => [...replaced].some((a) => a.text === l.text && Math.abs(l.x - a.x) < 0.5 && Math.abs(l.y - a.y) < 0.5);
     const editLines = item.annos.filter((a) => a.kind === 'edit').flatMap((a) => a.lines);
-    const strippedFlags = stripOriginalText(out, page, editLines.map((l) => l.text));
-    const stripped = new Set(editLines.filter((l, i) => strippedFlags[i]));
+    const retired = (item.retired || []).filter((r) => !r.baked && !editLines.some((l) => sameLine(l, r)));
+    const stripped = stripOriginalText(out, out.getPageCount() - 1, [...editLines, ...retired].filter((l) => !moved(l)), vp0);
+    if (gone) gone.set(item, (item.retired || []).filter((r) => !r.baked && (moved(r) || [...stripped].some((l) => sameLine(l, r)))));
 
     // Items on a layer below the page are drawn into a content stream that is
     // then moved in front of the page's own, so the page's ink prints over
     // them; everything else is appended after it, in stacking order.
-    const ordered = stackingOrder(item.annos);
+    const ordered = stackingOrder(item.annos.filter((a) => !replaced.has(a)));
     let belowRef = null;
     if (ordered.some((a) => layerOf(a) < PAGE_LAYER)) {
       page.getContentStream(false);
@@ -5410,8 +5431,12 @@ async function buildPdf(pageItems) {
         };
         const neighbours = item === state.pages[state.current] ? state.lines : [];
         a.lines.forEach((r) => {
-          if (stripped.has(r)) return;
+          if (moved(r)) return;
           const c = coverRect(r, neighbours);
+          if (stripped.has(r)) {
+            if (r.dot) box(c.x, c.y, r.dot + COVER_PAD * 2, c.h, a.bg);   // the drawn bullet
+            return;
+          }
           box(c.x, c.y, c.w, c.h, a.bg);
         });
 
@@ -6114,7 +6139,7 @@ function lexContent(src) {
 /* ----- Fonts: how far each string advances ----- */
 const FALLBACK_FONT = {
   ascent: 0.8, descent: -0.2,
-  codes: (s) => [...s].map((ch) => ({ w: 0.5, space: ch === ' ' })),
+  codes: (s) => [...s].map((ch) => ({ w: 0.5, space: ch === ' ', len: 1 })),
 };
 
 const STD_FONT_FOR = (base) => {
@@ -6196,7 +6221,7 @@ function readFontMetrics(ctx, dict) {
             len = Math.min(lens[lens.length - 1] || 2, s.length - i);
             for (let k = 0; k < len; k++) code = code * 256 + (s.charCodeAt(i + k) & 255);
           }
-          out.push({ w: widths.has(code) ? widths.get(code) : dw, space: len === 1 && code === 32 });
+          out.push({ w: widths.has(code) ? widths.get(code) : dw, space: len === 1 && code === 32, len });
           i += len;
         }
         return out;
@@ -6249,7 +6274,7 @@ function readFontMetrics(ctx, dict) {
     ascent, descent,
     codes: (s) => [...s].map((ch) => {
       const code = ch.charCodeAt(0) & 255;
-      return { w: widthOf(code), space: code === 32 };
+      return { w: widthOf(code), space: code === 32, len: 1 };
     }),
   };
 }
@@ -6259,10 +6284,10 @@ function readFontMetrics(ctx, dict) {
  * kinds and frames, looked up lazily by resource name.
  */
 function pageResources(lib, pageIndex) {
+  return resourcesOf(lib.context, lib.getPage(pageIndex).node.Resources());
+}
+function resourcesOf(ctx, res) {
   const L = PDFLib;
-  const ctx = lib.context;
-  const node = lib.getPage(pageIndex).node;
-  const res = node.Resources();
   const sub = (k) => {
     const d = res && res.lookup(L.PDFName.of(k));
     return d instanceof L.PDFDict ? d : null;
@@ -6319,11 +6344,17 @@ function readPageContent(lib, pageIndex) {
   const resolved = ctx.lookup(contents);
   const refs = resolved instanceof L.PDFArray ? resolved.asArray() : [contents];
   return refs.map((ref) => {
-    const s = ctx.lookup(ref);
-    if (s instanceof L.PDFRawStream) return bytesToLatin1(decodePDFRawStream(s).decode());
-    if (s && typeof s.getContents === 'function') return bytesToLatin1(s.getContents());
-    return '';
+    return streamText(ctx.lookup(ref)) || '';
   }).join('\n');
+}
+
+/** A stream's decoded text, whether read from a file or made by pdf-lib in this session; null if it is not a stream. */
+function streamText(s) {
+  if (s instanceof PDFRawStream) return bytesToLatin1(decodePDFRawStream(s).decode());
+  // pdf-lib's own streams hand back compressed bytes from getContents().
+  if (s && typeof s.getUnencodedContents === 'function') return bytesToLatin1(s.getUnencodedContents());
+  if (s && typeof s.getContents === 'function') return bytesToLatin1(s.getContents());
+  return null;
 }
 
 /* ----- Interpreting the stream ----- */
@@ -6361,6 +6392,8 @@ function scanContent(src, res) {
   let curIdx = 0;
   const pieces = [];
   const objects = [];
+  const shows = [];    // every show-text operator, with where each glyph starts and ends
+  const marks = [];    // the marked-content operators now open
   // The state before each operator (and after the last): where a
   // self-contained block may be inserted when an object is restacked.
   const points = [];
@@ -6408,6 +6441,9 @@ function scanContent(src, res) {
       case 'Tr': g.Tr = num(0); break;
       case 'Tf': g.font = a[0] && a[0].name; g.fontRaw = a[0] && a[0].raw; g.size = num(1); break;
       case 'BT': inText = true; Tm = Tlm = MAT_I; openPieces = []; break;
+      case 'BMC': marks.push(null); break;
+      case 'BDC': marks.push(o); break;
+      case 'EMC': marks.pop(); break;
       case 'ET': inText = false; openPieces.forEach((p) => { p.etEnd = o.end; }); openPieces = []; break;
       case 'TD': g.TL = -num(1); // falls through
       case 'Td': Tlm = matMul([1, 0, 0, 1, num(0), num(1)], Tlm); Tm = Tlm; break;
@@ -6427,10 +6463,13 @@ function scanContent(src, res) {
         // pushed apart by a gap wider than a few spaces (a table row written
         // as one array) becomes one segment per stretch of text.
         const info = { op: o, items: [], Tfs, Th, g: cloneGState(g) };
+        const show = { op: o, g: info.g, Tm, elems: [], marks: marks.filter(Boolean) };
+        shows.push(show);
         let x = 0, seg = null;
         const close = () => { if (seg) { seg.adv = x - seg.x0; info.items.push({ seg }); seg = null; } };
         for (const el of elems) {
           if (typeof el === 'number') {
+            show.elems.push({ num: el });
             const tx = -el / 1000 * Tfs * Th;
             if (o.op === 'TJ' && lineH > 0 && Math.abs(tx) > 0.6 * lineH) {
               close();
@@ -6445,8 +6484,12 @@ function scanContent(src, res) {
           if (!el || el.str == null || !el.raw) continue;
           if (!seg) seg = { x0: x, parts: [], ink: false };
           seg.parts.push(src.slice(el.raw[0], el.raw[1]));
-          for (const { w, space } of fm.codes(el.str)) {
+          let at = 0;
+          for (const { w, space, len } of fm.codes(el.str)) {
+            const x0 = x;
             x += (w * Tfs + g.Tc + (space ? g.Tw : 0)) * Th;
+            show.elems.push({ bytes: el.str.slice(at, at + len), x0, x1: x });
+            at += len;
             if (!space && visible) seg.ink = true;
           }
         }
@@ -6524,7 +6567,7 @@ function scanContent(src, res) {
         const m = xo.subtype === 'Form' ? matMul(xo.matrix, g.ctm) : g.ctm;
         const bb = xo.subtype === 'Form' ? xo.bbox : [0, 0, 1, 1];
         const quad = [[bb[0], bb[1]], [bb[2], bb[1]], [bb[2], bb[3]], [bb[0], bb[3]]].map(([x, y]) => matApply(m, x, y));
-        objects.push({ kind: xo.subtype === 'Image' ? 'image' : 'form', order: idx, i0: idx, i1: idx, start: o.start, end: o.end, quad, box: quadBox(quad), g: cloneGState(g) });
+        objects.push({ kind: xo.subtype === 'Image' ? 'image' : 'form', name, matrix: xo.matrix, order: idx, i0: idx, i1: idx, start: o.start, end: o.end, quad, box: quadBox(quad), g: cloneGState(g) });
         break;
       }
       case 'BI': {
@@ -6575,7 +6618,7 @@ function scanContent(src, res) {
 
   objects.sort((p, q) => p.order - q.order);
   points.push({ inText, inPath: !!path, clips: g.clips, ctm: g.ctm });
-  return { objects, endDepth: stack.length, points, opStart: ops.map((o) => o.start), srcLength: src.length };
+  return { objects, shows, endDepth: stack.length, points, opStart: ops.map((o) => o.start), srcLength: src.length };
 }
 
 /* ----- Rewriting ----- */
@@ -7590,10 +7633,12 @@ $('btnExtract2').onclick = async () => {
   btn.disabled = true;
   btn.querySelector('span').textContent = 'Extracting…';
   try {
+    // Read the document as it would be saved, so edits count and old text does not.
+    const edited = await pdfjsLib.getDocument({ data: await buildPdf(state.pages) }).promise;
     const chunks = [];
     for (let i = 0; i < state.pages.length; i++) {
       const item = state.pages[i];
-      const page = await getPdfPage(item);
+      const page = await edited.getPage(i + 1);
       const content = await page.getTextContent();
       const vp1 = page.getViewport({ scale: 1, rotation: item.rotation });
       const rows = new Map();
