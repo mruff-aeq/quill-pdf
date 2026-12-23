@@ -221,6 +221,16 @@ window.__pending = null;
   body.ctx-active .ribbon { border-bottom: 0; }
   body.ctx-active .ribbon-body { display: none; }
   .cpanel .hint { color: var(--muted); font-size: 12px; }
+  /* One height for every tab and mode on desktop, so the page below never moves when they change. */
+  @media (min-width: 769px) {
+    :root { --ribbon-h: 104px; }
+    .ribbon-body { height: var(--ribbon-h); overflow-y: hidden; }
+    .cpanel { height: calc(var(--ribbon-h) + 1px); align-content: safe center; overflow-y: auto; }   /* +1: the ribbon's own bottom line */
+    .cpanel > .hint { flex: 1 1 0; min-width: 0; }
+    .cpanel > .et-tools:empty { display: none; }
+  }
+  /* Narrow windows: the Home tab scrolls sideways, and its scroll bar needs room. */
+  @media (min-width: 769px) and (max-width: 1000px) { :root { --ribbon-h: 116px; } }
   .cpanel > .et-tools { flex: 1 1 0; min-width: 0; }
   .cpanel > .spacer { display: none; }
   #btnEditDone, #btnObjDone { margin-left: auto; }
@@ -8715,8 +8725,8 @@ if (window.__pending) {
       if (now && !was) activate(panelId);
       if (!now && was && panel.classList.contains('active')) {
         // Fall back to another strip that is still showing (Edit Object while
-        // an item's Format strip closes), not the full ribbon, so the page
-        // does not jump down under the pointer.
+        // an item's Format strip closes), not the full ribbon, so the
+        // mode's own tools stay in reach.
         const other = ['objBar', 'editBar', 'selBar'].find((id) => id !== panelId && visible($(id)));
         activate(other || lastTab);
       }
