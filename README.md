@@ -43,6 +43,7 @@ Click **Edit object**. Now anything on page can be grabbed. Text line. Shape. Li
 - Many thing act like one? Turn on **Group select**. Drag mouse over area. Everything fully inside get picked. Click **Group** under frame. Now one thing: move, resize, rotate, delete together. Click **Ungroup**, many thing again.
 - Shift+click add or remove one thing. Ctrl+G group. Ctrl+Shift+G ungroup. Group live while file open, not saved inside PDF.
 - Arrow keys nudge. Shift nudge more.
+- Want thing as picture? Click download badge under duplicate, or **Download** in bar. Get PNG, see-through background, rest of page gone. Scanned signature lose white paper too. Photo stay whole.
 - Real change inside PDF, not paint on top. Deleted text gone from file.
 - On phone: tap to pick, then drag inside box.
 
