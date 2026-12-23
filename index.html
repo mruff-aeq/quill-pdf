@@ -249,6 +249,18 @@ window.__pending = null;
   .obj-sel.tight-r .obj-del { right: -4px; top: -30px; }
   .obj-sel.tight-r .obj-dup { right: 20px; top: -30px; }
   .obj-sel.tight-l .move-handle { left: -4px; top: -30px; }
+  /* Group select: a drag draws a marquee, so touch must not scroll the page. */
+  body.obj-group #objLayer { touch-action: none; cursor: crosshair; }
+  .obj-box.k-group { border: 1px dashed var(--accent); background: rgba(43,87,154,.05); }
+  .obj-marquee { position: absolute; box-sizing: border-box; border: 1px dashed var(--accent); background: rgba(43,87,154,.12); pointer-events: none; }
+  .obj-member { position: absolute; box-sizing: border-box; transform-origin: 50% 50%; outline: 1px solid var(--accent); background: rgba(43,87,154,.12); pointer-events: none; }
+  .obj-grp {
+    position: absolute; left: 50%; bottom: -34px; transform: translateX(-50%); height: 24px; padding: 0 9px; border: 0; border-radius: 12px;
+    background: var(--accent); color: #fff; display: flex; align-items: center; gap: 5px; font-size: 12px; line-height: 1; white-space: nowrap;
+    cursor: pointer; pointer-events: auto; touch-action: none; box-shadow: 0 1px 2px rgba(0,0,0,.25);
+  }
+  .obj-grp:hover { background: var(--word-dk); }
+  .obj-sel.tight-b .obj-grp { bottom: 6px; }
   .obj-ghost { opacity: .85; outline: 1px dashed var(--accent); }
   .et-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; }
   .et-tools .tb, .tb {
@@ -577,6 +589,7 @@ window.__pending = null;
     .obj-sel .move-handle { width: 28px; height: 28px; line-height: 28px; font-size: 17px; left: -36px; top: -8px; }
     .obj-del, .obj-dup { width: 28px; height: 28px; right: -36px; top: -8px; }
     .obj-dup { top: 24px; }
+    .obj-grp { height: 32px; padding: 0 13px; border-radius: 16px; font-size: 14px; bottom: -44px; }
     .obj-sel .rot-handle { width: 20px; height: 20px; margin-left: -10px; top: -36px; }
     .obj-sel .rot-handle::after { top: 18px; height: 16px; }
     .obj-sel.tight-r .obj-del { right: -6px; top: -40px; }
@@ -669,6 +682,8 @@ window.__pending = null;
   <symbol id="i-front" viewBox="0 0 24 24"><rect x="3" y="9" width="12" height="12" rx="1" stroke-dasharray="2 2"/><rect x="9" y="3" width="12" height="12" rx="1" fill="currentColor" fill-opacity=".2"/><path d="M15 9l-5 5M15 9v4M15 9h-4"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><rect x="9" y="3" width="12" height="12" rx="1" stroke-dasharray="2 2"/><rect x="3" y="9" width="12" height="12" rx="1" fill="currentColor" fill-opacity=".2"/><path d="M9 15l5-5M9 15v-4M9 15h4"/></symbol>
   <symbol id="i-obj" viewBox="0 0 24 24"><rect x="3" y="3" width="12" height="12" rx="1" stroke-dasharray="2 2"/><path d="M10 10l10 3.6-4.2 1.4-1.4 4.2z"/></symbol>
+  <symbol id="i-group" viewBox="0 0 24 24"><rect x="2.5" y="2.5" width="19" height="19" rx="1" stroke-dasharray="2.5 2.5"/><rect x="6" y="6" width="8" height="8" rx="1"/><path d="M14 10h4v8h-8v-4"/></symbol>
+  <symbol id="i-ungroup" viewBox="0 0 24 24"><rect x="3" y="3" width="8.5" height="8.5" rx="1"/><rect x="12.5" y="12.5" width="8.5" height="8.5" rx="1"/><path d="M15 9l4-4M19 8V5h-3M9 15l-4 4M5 16v3h3"/></symbol>
   <symbol id="i-box" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="14" rx="1" fill="currentColor" fill-opacity=".15"/></symbol>
   <symbol id="i-rotl" viewBox="0 0 24 24"><path d="M3 5v5h5"/><path d="M3.5 10a8.5 8.5 0 1 1 1.6 5.5"/><rect x="9" y="12" width="9" height="8" rx="1"/></symbol>
   <symbol id="i-rotr" viewBox="0 0 24 24"><path d="M21 5v5h-5"/><path d="M20.5 10a8.5 8.5 0 1 0-1.6 5.5"/><rect x="6" y="12" width="9" height="8" rx="1"/></symbol>
@@ -848,6 +863,7 @@ window.__pending = null;
     <div class="et-tools" id="selTools"></div>
   </div>
   <div class="cpanel hidden" id="objBar">
+    <button class="tb" id="btnObjGroup" aria-pressed="false" title="Group select: drag over an area to pick every object inside it, then group them so they act as one"><svg class="ic"><use href="#i-group"/></svg> Group select</button>
     <span class="hint" id="objHint">Every object has a box. Click one to select it, then drag it or ✥ to move, the round handle to rotate, a corner to resize, × to delete. Click again for what lies underneath.</span>
     <div class="et-tools" id="objTools"></div>
     <span class="spacer"></span>
@@ -1074,7 +1090,7 @@ function updateHistoryButtons() {
 function checkpoint() {
   clearTimeout(undoLog.timer);
   undoLog.timer = 0;
-  if (undoLog.restoring || baking || gestureActive || !state.pages.length) return;
+  if (undoLog.restoring || baking || gestureActive || objState.busy || !state.pages.length) return;
   const snap = takeSnapshot();
   const last = undoLog.stack[undoLog.at];
   if (!last || !sameDocument(last, snap)) {
@@ -1120,7 +1136,7 @@ async function restoreSnapshot(snap, current) {
 
 /** Undo (-1) or redo (+1), keeping the text box being typed into open if it survives. */
 async function stepHistory(dir) {
-  if (undoLog.stepping || undoLog.restoring) return;
+  if (undoLog.stepping || undoLog.restoring || objState.busy) return;
   const open = editor && editor.a;
   const page = state.current;
   closeTextEditor();
@@ -3111,6 +3127,7 @@ async function bakeDocument() {
       retired: (p.retired || []).filter((r) => !(gone.get(p) || []).includes(r)).map((r) => ({ ...r, baked: true })),
       ruled: p.ruled ? [...p.ruled] : [],
       bands: p.bands ? [...p.bands] : [],
+      groups: p.groups,
     }));
     state.activeAnno = null;
     await renderThumbs();
@@ -4299,7 +4316,7 @@ function layerTarget() {
 }
 
 /** A page object picked in Edit object mode, which the ribbon's layer buttons restack too. */
-const nativeLayerTarget = () => state.objMode && !editor && (() => { const s = currentObjSel(); return s && s.native; })();
+const nativeLayerTarget = () => state.objMode && !editor && (() => { const s = currentObjSel(); return s && (s.native || s.group); })();
 
 function updateLayerButtons() {
   const off = !layerTarget() && !nativeLayerTarget();
@@ -5077,6 +5094,7 @@ function duplicatePage(i) {
     retired: p.retired ? JSON.parse(JSON.stringify(p.retired)) : [],
     ruled: p.ruled ? JSON.parse(JSON.stringify(p.ruled)) : [],
     bands: p.bands ? JSON.parse(JSON.stringify(p.bands)) : [],
+    groups: p.groups ? JSON.parse(JSON.stringify(p.groups)) : undefined,
   });
   renderThumbs();
 }
@@ -6610,6 +6628,8 @@ function scanContent(src, res) {
         group.pieces.push(p);
         continue;
       }
+      // Blank strings elsewhere, such as the gap left where text was moved away, do not end the line.
+      if (!p.ink && group.pieces.some((q) => q.ink)) continue;
       flush();
     }
     group = { pieces: [p] };
@@ -6706,19 +6726,58 @@ function restackPlace(scan, obj, how, visible) {
   return null;
 }
 
+/**
+ * The same for several objects that move together: { place, movers }, or null.
+ * A step forward or backward takes only the members on the near side of the
+ * place, so members already past it keep their order.
+ */
+function restackGroupPlace(scan, objs, how, visible) {
+  const set = new Set(objs);
+  const others = visible.filter((o) => !set.has(o));
+  const above = others.filter((o) => objs.some((m) => o.i0 > m.i1 && boxOverlap(o.box, m.box) > 0.01));
+  const below = others.filter((o) => objs.some((m) => o.i1 < m.i0 && boxOverlap(o.box, m.box) > 0.01));
+  const last = scan.points.length - 1;
+  const ok = (k) => {
+    const p = scan.points[k];
+    if (!p || p.inText || p.inPath) return false;
+    const cb = clipBoxOf(p);
+    return !cb || objs.every((m) => boxInside(m.box, cb));
+  };
+  const forwardFrom = (k) => { for (; k < last; k++) if (ok(k)) return k; return 'end'; };
+  const backwardFrom = (k) => { for (; k >= 0; k--) if (ok(k)) return k; return 0; };
+  if (how === 'front') return above.length ? { place: 'end', movers: objs } : null;
+  if (how === 'back') return below.length ? { place: backwardFrom(Math.min(...others.map((o) => o.i0))), movers: objs } : null;
+  if (how === 'forward' && above.length) {
+    const t = above.reduce((p, q) => (q.i0 < p.i0 ? q : p));
+    const place = forwardFrom(t.i1 + 1);
+    return { place, movers: objs.filter((m) => place === 'end' || m.i0 < place) };
+  }
+  if (how === 'backward' && below.length) {
+    const t = below.reduce((p, q) => (q.i1 > p.i1 ? q : p));
+    const place = backwardFrom(t.i0);
+    return { place, movers: objs.filter((m) => m.i0 >= place) };
+  }
+  return null;
+}
+
 const boxInside = (b, c, tol = 0.75) => b.x0 >= c.x0 - tol && b.y0 >= c.y0 - tol && b.x1 <= c.x1 + tol && b.y1 <= c.y1 + tol;
 const moveBox = (b, M) => quadBox(boxQuad(b).map(([x, y]) => matApply(M, x, y)));
 
 /**
- * Apply edits to a content stream: [{ obj, del: true } | { obj, M }], where M
- * is the change in page space (p' = p × M). Returns the new stream text.
+ * Apply edits to a content stream: [{ obj, del: true } | { obj, M } |
+ * { obj, M, copy: true }], where M is the change in page space (p' = p × M)
+ * and a copy leaves the original in place. Returns the new stream text.
+ *
+ * With several edits, two can touch the same spot: one object's closing
+ * instructions go before the next one's opening ones, whatever order the
+ * edits came in (`rank`).
  */
 function rewriteContent(src, scan, edits) {
   const splices = [];
   const tail = [];
   const removedText = new Map();   // show-text operator → the segments taken out of it
   let seq = 0;
-  const splice = (at, end, text) => splices.push({ at, end, text, seq: seq++ });
+  const splice = (at, end, text, rank = 2) => splices.push({ at, end, text, rank, seq: seq++ });
   const relocated = (obj, M) => {
     const lines = ['q'];
     for (const c of obj.g.clips) {
@@ -6731,7 +6790,8 @@ function rewriteContent(src, scan, edits) {
     return lines.join('\n');
   };
 
-  for (const { obj, del, M, place } of edits) {
+  for (const { obj, del, M, place, copy: twin } of [...edits].sort((p, q) => p.obj.order - q.obj.order)) {
+    if (twin) { tail.push(relocated(obj, M)); continue; }
     if (place !== undefined && place !== null) {
       // Restack: take it out of its place and draw it, self-contained, elsewhere.
       if (obj.kind === 'text') {
@@ -6749,7 +6809,7 @@ function rewriteContent(src, scan, edits) {
       else {
         const at = place < scan.opStart.length ? scan.opStart[place] : scan.srcLength;
         const back = matInv(scan.points[place].ctm) || MAT_I;
-        splice(at, at, `\nq ${matStr(back)} cm\n${block}\nQ\n`);
+        splice(at, at, `\nq ${matStr(back)} cm\n${block}\nQ\n`, 1);
       }
       continue;
     }
@@ -6767,7 +6827,7 @@ function rewriteContent(src, scan, edits) {
         if (!del && !relocate) {
           const copy = `q ${matStr(matMul(matMul(p.g.ctm, M), matInv(p.g.ctm)))} cm ${stateOps(p.g)} ` +
             `BT ${textStateOps(p.g)} ${matStr(p.Tm)} Tm ${p.showRaw} ET Q`;
-          splice(p.etEnd, p.etEnd, '\n' + copy + '\n');
+          splice(p.etEnd, p.etEnd, '\n' + copy + '\n', 1);
         }
       }
       if (relocate) tail.push(relocated(obj, M));
@@ -6780,7 +6840,7 @@ function rewriteContent(src, scan, edits) {
         splice(obj.paintOp.opStart, obj.paintOp.end, 'n');
         if (!del) {
           if (relocate) tail.push(relocated(obj, M));
-          else splice(obj.end, obj.end, `\nq ${matStr(A)} cm\n${objectBody(src, obj)}\nQ\n`);
+          else splice(obj.end, obj.end, `\nq ${matStr(A)} cm\n${objectBody(src, obj)}\nQ\n`, 0);
         }
       } else if (del) {
         splice(obj.start, obj.end, '');
@@ -6789,7 +6849,7 @@ function rewriteContent(src, scan, edits) {
         tail.push(relocated(obj, M));
       } else {
         splice(obj.start, obj.start, `q ${matStr(A)} cm\n`);
-        splice(obj.end, obj.end, '\nQ');
+        splice(obj.end, obj.end, '\nQ', 0);
       }
       continue;
     }
@@ -6799,12 +6859,12 @@ function rewriteContent(src, scan, edits) {
     else if (relocate) { splice(obj.start, obj.end, ''); tail.push(relocated(obj, M)); }
     else {
       splice(obj.start, obj.start, `q ${matStr(A)} cm `);
-      splice(obj.end, obj.end, ' Q');
+      splice(obj.end, obj.end, ' Q', 0);
     }
   }
 
   for (const [info, removed] of removedText) splice(info.op.start, info.op.end, textOpWithout(info, removed));
-  splices.sort((p, q) => (q.at - p.at) || (q.seq - p.seq));
+  splices.sort((p, q) => (q.at - p.at) || (q.rank - p.rank) || (q.seq - p.seq));
   let out = src;
   for (const s of splices) out = out.slice(0, s.at) + s.text + out.slice(s.end);
   if (tail.length) {
@@ -6825,11 +6885,25 @@ function rewriteContent(src, scan, edits) {
  *
  * On touch screens a drag that starts on an unselected spot scrolls the page
  * as usual; tap to select first, then drag inside the selection frame.
+ *
+ * With Group select on, a drag that starts outside the selection draws a
+ * marquee instead and picks everything wholly inside it (Shift+click adds or
+ * takes away one). Several picked things share one frame, and its Group
+ * button makes them a group: from then on a click on any of them takes all.
+ *
+ * A target is { native }, { anno } or { group: [targets], id }, where `id` is
+ * null for a selection that has not been grouped. An added item carries its
+ * group's id in `group`. The page's own objects are read afresh from the page
+ * every time it changes, so a page item's `groups` remembers those by kind and
+ * place: [{ id, parts: [{ kind, box }] }].
  */
 state.objMode = false;
 const objState = {
   key: '', text: '', scan: null, list: [], views: null,
-  sel: null,        // { native: object } — added items are selected through state.activeAnno
+  sel: null,        // { native } or { group, id } — a single added item is selected through state.activeAnno
+  groupOf: new Map(),   // page object or added item → group id, for what is grouped without saying so itself
+  loose: new Map(),     // group id → remembered parts that are not on the page as objects right now
+  marquee: false,
   hover: null, busy: false, want: null, nudge: null,
 };
 const OBJ_KIND_LABEL = { text: 'Text', path: 'Shape', image: 'Image', form: 'Graphic' };
@@ -6883,22 +6957,184 @@ async function refreshObjects() {
     if (o.kind === 'text' && retired.some((r) => rectOverlap(r, o.ur) > 0.5 * o.ur.w * o.ur.h)) return false;
     return true;
   });
-  if (objState.sel && !objState.list.includes(objState.sel.native)) objState.sel = null;
+  resolveGroups(item);
+  if (objState.sel && objState.sel.native && !objState.list.includes(objState.sel.native)) objState.sel = null;
   if (objState.want) {
-    const { kind, box } = objState.want;
+    const { parts, annos, id } = objState.want;
     objState.want = null;
-    const cx = (box.x0 + box.x1) / 2, cy = (box.y0 + box.y1) / 2;
-    let best = null, bestD = 20;
-    for (const o of objState.list) {
-      if (o.kind !== kind) continue;
-      const d = Math.hypot((o.box.x0 + o.box.x1) / 2 - cx, (o.box.y0 + o.box.y1) / 2 - cy) +
-        Math.abs((o.box.x1 - o.box.x0) - (box.x1 - box.x0)) + Math.abs((o.box.y1 - o.box.y0) - (box.y1 - box.y0));
-      if (d < bestD) { bestD = d; best = o; }
-    }
-    if (best) objState.sel = { native: best };
+    const found = [...new Set(matchParts(parts, objState.list, parts.length + annos.length > 1 ? 3 : 20).flat())];
+    objState.sel = groupTarget([...found.map((o) => ({ native: o })), ...annos.map((a) => ({ anno: a }))], id);
   }
   drawObjBoxes();
   drawObjFrame();
+}
+
+/* ----- Groups ----- */
+
+/** The objects on the page that each remembered part is now: normally one, none if it is gone. */
+function matchParts(parts, list, tol) {
+  const used = new Set();
+  return parts.map(({ kind, box }) => {
+    let best = null, bestD = tol;
+    for (const o of list) {
+      if (o.kind !== kind || used.has(o)) continue;
+      const b = o.box;
+      const d = Math.hypot((b.x0 + b.x1 - box.x0 - box.x1) / 2, (b.y0 + b.y1 - box.y0 - box.y1) / 2) +
+        Math.abs((b.x1 - b.x0) - (box.x1 - box.x0)) + Math.abs((b.y1 - b.y0) - (box.y1 - box.y0));
+      if (d < bestD) { bestD = d; best = o; }
+    }
+    // Text moved up against other text on its line is read as one longer line.
+    // The other way round, a line can come back as several shorter ones.
+    let found = best ? [best] : [];
+    if (!best && kind === 'text') {
+      const texts = list.filter((o) => o.kind === 'text');
+      found = texts.filter((o) => boxInside(box, o.box, 1)).slice(0, 1);
+      if (!found.length) found = texts.filter((o) => !used.has(o) && boxInside(o.box, box, 1));
+    }
+    found.forEach((o) => used.add(o));
+    return found;
+  });
+}
+
+/** Work out which of the page's objects belong to its groups. */
+function resolveGroups(item) {
+  objState.groupOf = new Map();
+  objState.loose = new Map();
+  for (const { id, parts } of item.groups || []) {
+    const free = objState.list.filter((o) => !objState.groupOf.has(o));
+    matchParts(parts, free, 2).forEach((found, i) => {
+      if (found.length) { found.forEach((o) => objState.groupOf.set(o, id)); return; }
+      objState.loose.set(id, [...(objState.loose.get(id) || []), parts[i]]);
+      // A text line since opened in Edit text: the box that replaced it takes its place in the group.
+      if (parts[i].kind !== 'text') return;
+      const r = viewRect(parts[i].box, objState.views.vp0);
+      const box = item.annos.find((a) => a.kind === 'edit' && a.lines.some((l) => rectOverlap(l, r) > 0.5 * r.w * r.h));
+      if (box) objState.groupOf.set(box, id);
+    });
+  }
+}
+
+/** The page's groups as remembered parts, each object where `boxOf` puts it (null: gone). */
+function groupRecords(boxOf = (o) => o.box) {
+  const out = new Map();
+  const add = (id, part) => { if (!out.has(id)) out.set(id, []); out.get(id).push(part); };
+  for (const [o, id] of objState.groupOf) {
+    if (!objState.list.includes(o)) continue;   // an added item
+    const box = boxOf(o);
+    if (box) add(id, { kind: o.kind, box });
+  }
+  for (const [id, parts] of objState.loose) parts.forEach((p) => add(id, p));
+  return out.size ? [...out].map(([id, parts]) => ({ id, parts })) : undefined;
+}
+
+const groupIdOf = (t) => (t.anno && t.anno.group) || objState.groupOf.get(t.native || t.anno) || null;
+const pageItems = () => state.pages[state.current].annos.filter((a) => LAYERABLE.has(a.kind));
+
+function groupMembers(id) {
+  return [
+    ...objState.list.filter((o) => objState.groupOf.get(o) === id).map((o) => ({ native: o })),
+    ...pageItems().map((a) => ({ anno: a })).filter((t) => groupIdOf(t) === id),
+  ];
+}
+
+/** Several targets as one; a lone one stays itself. */
+function groupTarget(targets, id = null) {
+  return targets.length > 1 ? { group: targets, id } : targets[0] || null;
+}
+
+/** A thing on the page, or the whole group it belongs to. */
+function wholeTarget(t) {
+  if (!t || t.group) return t;
+  const id = groupIdOf(t);
+  return (id && groupTarget(groupMembers(id), id)) || t;
+}
+
+const membersOf = (t) => (!t ? [] : t.group || [t]);
+const nativesOf = (t) => membersOf(t).filter((m) => m.native).map((m) => m.native);
+const annosOf = (t) => membersOf(t).filter((m) => m.anno).map((m) => m.anno);
+
+const newGroupId = () => {
+  const used = state.pages.flatMap((p) => [...(p.groups || []).map((g) => g.id), ...p.annos.map((a) => a.group || 0)]);
+  return Math.max(0, ...used) + 1;
+};
+
+/** Make the selected things one group. Groups among them are taken in whole. */
+function groupSelection() {
+  const sel = currentObjSel();
+  if (!sel || !sel.group || sel.id || objState.busy) return;
+  const id = newGroupId();
+  for (const old of new Set(sel.group.map(groupIdOf).filter(Boolean))) {
+    const parts = objState.loose.get(old);
+    if (parts) { objState.loose.delete(old); objState.loose.set(id, [...(objState.loose.get(id) || []), ...parts]); }
+  }
+  sel.group.forEach((t) => { if (t.native) objState.groupOf.set(t.native, id); else { t.anno.group = id; objState.groupOf.delete(t.anno); } });
+  groupsChanged({ group: sel.group, id }, `Grouped ${sel.group.length} objects. They now move, resize and rotate as one.`);
+}
+
+/** Take the selected group apart; its members stay selected. */
+function ungroupSelection() {
+  const sel = currentObjSel();
+  if (!sel || !sel.id || objState.busy) return;
+  objState.loose.delete(sel.id);
+  sel.group.forEach((t) => { objState.groupOf.delete(t.native || t.anno); if (t.anno) delete t.anno.group; });
+  groupsChanged({ group: sel.group, id: null }, `Ungrouped ${sel.group.length} objects.`);
+}
+
+function groupsChanged(sel, message) {
+  state.pages[state.current].groups = groupRecords();
+  objState.sel = sel;
+  objState.hover = null;
+  drawObjBoxes();
+  drawObjFrame();
+  setStatus(message);
+  scheduleCheckpoint();
+}
+
+function setGroupSelect(on) {
+  objState.marquee = !!on;
+  document.body.classList.toggle('obj-group', objState.marquee);
+  $('btnObjGroup').classList.toggle('on', objState.marquee);
+  $('btnObjGroup').setAttribute('aria-pressed', String(objState.marquee));
+  updateObjBar();
+}
+$('btnObjGroup').onclick = () => setGroupSelect(!objState.marquee);
+
+/** Drag out a box and select everything wholly inside it; a plain click still picks what is under it. */
+function startMarquee(e, from, clicked) {
+  let el = null, r = null;
+  objState.hover = null;
+  trackObjPointer(e, (dx, dy, ev) => {
+    if (!el && Math.hypot(dx, dy) < 4) return;
+    if (!el) {
+      selectObj(null);
+      el = document.createElement('div');
+      el.className = 'obj-marquee';
+      $('objLayer').appendChild(el);
+    }
+    const p = objPoint(ev);
+    r = { x: Math.min(from.x, p.x), y: Math.min(from.y, p.y), w: Math.abs(p.x - from.x), h: Math.abs(p.y - from.y), rot: 0 };
+    placeBox(el, r);
+  }, (cancelled) => {
+    if (el) el.remove();
+    if (cancelled) return;
+    if (!r) { selectObj(clicked); return; }
+    const inside = (f) => frameCorners(f).every(([x, y]) => x >= r.x - 1 && y >= r.y - 1 && x <= r.x + r.w + 1 && y <= r.y + r.h + 1);
+    const all = [...objState.list.map((o) => ({ native: o })), ...pageItems().map((a) => ({ anno: a }))];
+    const picked = all.filter((t) => inside(objFrameOf(wholeTarget(t))));
+    const ids = new Set(picked.map(groupIdOf));
+    selectObj(picked.length && ids.size === 1 ? wholeTarget(picked[0]).id ? wholeTarget(picked[0]) : groupTarget(picked) : groupTarget(picked));
+    if (!picked.length) setStatus('Nothing lies wholly inside that area. Drag right around the objects you want.');
+  });
+}
+
+/** Shift+click: put a thing into the selection, or take it out. */
+function toggleInSelection(t) {
+  const now = membersOf(currentObjSel());
+  const its = membersOf(t);
+  const has = (list, m) => list.some((x) => sameObjTarget(x, m));
+  const rest = its.every((m) => has(now, m)) ? now.filter((m) => !has(its, m)) : [...now, ...its.filter((m) => !has(now, m))];
+  const id = rest.length ? groupIdOf(rest[0]) : null;
+  selectObj(id && rest.length === groupMembers(id).length && rest.every((m) => groupIdOf(m) === id) ? { group: rest, id } : groupTarget(rest));
 }
 
 function pointInSubs(subs, x, y) {
@@ -6941,7 +7177,7 @@ function nativeHit(o, x, y, tol) {
 
 /** Where an added item sits in the rotated page view, at zoom 1. */
 function annoFrame(a) {
-  if (a.kind === 'edit') return { ...toCanvasRect(annoBox(a), objState.views.vp0, objState.views.vp1), rot: 0 };
+  if (IN_TEXT_SPACE.has(a.kind)) return { ...toCanvasRect(annoBox(a), objState.views.vp0, objState.views.vp1), rot: 0 };
   const b = annoBox(a);
   return { x: b.x, y: b.y, w: b.w, h: b.h, rot: a.rot || 0 };
 }
@@ -6963,20 +7199,34 @@ function objHits(x, y) {
   const hitAnnos = annos.filter((a) => annoHit(a, x, y, tol));
   const [ux, uy] = objState.views.vp1.convertToPdfPoint(x, y);
   const natives = objState.list.filter((o) => nativeHit(o, ux, uy, tol)).reverse().map((o) => ({ native: o }));
-  return [
+  const hits = [
     ...hitAnnos.filter((a) => layerOf(a) >= PAGE_LAYER).map((a) => ({ anno: a })),
     ...natives,
     ...hitAnnos.filter((a) => layerOf(a) < PAGE_LAYER).map((a) => ({ anno: a })),
-  ];
+  ].map(wholeTarget);
+  return hits.filter((t, i) => hits.findIndex((h) => sameObjTarget(h, t)) === i);
 }
 
 function currentObjSel() {
-  if (objState.sel && objState.list.includes(objState.sel.native)) return objState.sel;
+  const s = objState.sel;
+  if (s && s.native && objState.list.includes(s.native)) return s;
+  if (s && s.id) {
+    const members = groupMembers(s.id);
+    if (members.length > 1) return { group: members, id: s.id };
+  } else if (s && s.group) {
+    const items = pageItems();
+    if (s.group.every((t) => (t.native ? objState.list.includes(t.native) : items.includes(t.anno)))) return s;
+  }
   const a = state.activeAnno;
   if (a && LAYERABLE.has(a.kind) && state.pages[state.current].annos.includes(a)) return { anno: a };
   return null;
 }
-const sameObjTarget = (p, q) => !!p && !!q && (p.native ? p.native === q.native : p.anno === q.anno);
+function sameObjTarget(p, q) {
+  if (!p || !q || !p.group !== !q.group) return false;
+  if (!p.group) return p.native ? p.native === q.native : p.anno === q.anno;
+  if (p.id || q.id) return p.id === q.id;
+  return p.group.length === q.group.length && p.group.every((t, i) => sameObjTarget(t, q.group[i]));
+}
 
 function selectObj(t) {
   if (t && t.anno) {
@@ -6995,6 +7245,7 @@ function selectObj(t) {
 
 /** An object's frame in the rotated page view at zoom 1: { x, y, w, h, rot }, turned about its centre. */
 function objFrameOf(t) {
+  if (t.group) return orientedFrame(t.group.flatMap((m) => frameCorners(objFrameOf(m))), 0);
   if (t.native) return t.native.frame || { ...t.native.vr, rot: 0 };
   return annoFrame(t.anno);
 }
@@ -7056,17 +7307,24 @@ function drawObjBoxes() {
     placeBox(b, f);
     frag.appendChild(b);
   };
-  objState.list.forEach((o) => add(objFrameOf({ native: o }), 'k-' + o.kind));
-  state.pages[state.current].annos.filter((a) => LAYERABLE.has(a.kind)).forEach((a) => add(annoFrame(a), 'k-item'));
+  // A group shows as one object, so it gets one box.
+  const groups = new Map();
+  const place = (t, cls) => {
+    const whole = wholeTarget(t);
+    if (whole.group) groups.set(whole.id, whole); else add(objFrameOf(t), cls);
+  };
+  objState.list.forEach((o) => place({ native: o }, 'k-' + o.kind));
+  pageItems().forEach((a) => place({ anno: a }, 'k-item'));
+  groups.forEach((g) => add(objFrameOf(g), 'k-group'));
   boxes.appendChild(frag);
 }
 
 const OBJ_ROTATABLE = new Set([...ROTATABLE, 'edit']);
-const canRotate = (t) => !!t && (t.native ? true : OBJ_ROTATABLE.has(t.anno.kind));
+const canRotate = (t) => !!t && membersOf(t).every((m) => m.native || OBJ_ROTATABLE.has(m.anno.kind));
 
 function drawObjFrame() {
   const host = $('objLayer');
-  host.querySelectorAll('.obj-hover, .obj-sel').forEach((el) => el.remove());
+  host.querySelectorAll('.obj-hover, .obj-sel, .obj-member').forEach((el) => el.remove());
   updateObjBar();
   if (!state.objMode || !objState.views) return;
   const sel = currentObjSel();
@@ -7077,6 +7335,15 @@ function drawObjFrame() {
     host.appendChild(h);
   }
   if (!sel) return;
+  // Before they are grouped, show which things the frame has taken.
+  if (sel.group && !sel.id) {
+    sel.group.forEach((t) => {
+      const m = document.createElement('div');
+      m.className = 'obj-member';
+      placeBox(m, objFrameOf(t));
+      host.appendChild(m);
+    });
+  }
   const f = document.createElement('div');
   f.className = 'obj-sel';
   const fr = objFrameOf(sel);
@@ -7086,6 +7353,7 @@ function drawObjFrame() {
     const room = 40 / state.zoom;
     if (fr.x + fr.w + room > objState.views.vp1.width) f.classList.add('tight-r');
     if (fr.x - room < 0) f.classList.add('tight-l');
+    if (fr.y + fr.h + room > objState.views.vp1.height) f.classList.add('tight-b');
   }
   CORNERS.forEach((corner) => {
     const h = document.createElement('div');
@@ -7108,7 +7376,25 @@ function drawObjFrame() {
     f.appendChild(rh);
   }
   frameBadges(f, { onDelete: () => deleteObjSel(), onDuplicate: () => duplicateSelection() });
+  if (sel.group) {
+    const g = document.createElement('button');
+    g.className = 'obj-grp';
+    g.title = sel.id ? 'Ungroup: make these separate objects again (Ctrl+Shift+G)' : 'Group: make these act as one object (Ctrl+G)';
+    g.innerHTML = groupLabel(sel);
+    g.addEventListener('pointerdown', (e) => { e.stopPropagation(); e.preventDefault(); });
+    g.addEventListener('click', (e) => { e.stopPropagation(); toggleGroup(); });
+    f.appendChild(g);
+  }
   host.appendChild(f);
+}
+
+const groupLabel = (sel) => (sel.id
+  ? '<svg class="ic" width="14" height="14"><use href="#i-ungroup"/></svg> Ungroup'
+  : '<svg class="ic" width="14" height="14"><use href="#i-group"/></svg> Group');
+
+function toggleGroup() {
+  const sel = currentObjSel();
+  if (sel && sel.id) ungroupSelection(); else groupSelection();
 }
 
 /**
@@ -7138,17 +7424,22 @@ function frameBadges(host, { onDelete, onDuplicate, deleteTitle = 'Delete (Del)'
     onDuplicate);
 }
 
+const OBJ_HINT = $('objHint').textContent;
+const OBJ_GROUP_HINT = 'Drag over an area to pick every object that lies wholly inside it, then click Group. Shift+click adds or removes one.';
+
 function updateObjBar() {
   const tools = $('objTools');
   if (!tools) return;
   tools.textContent = '';
   const sel = state.objMode ? currentObjSel() : null;
   $('objHint').classList.toggle('hidden', !!sel);
+  $('objHint').textContent = objState.marquee ? OBJ_GROUP_HINT : OBJ_HINT;
   updateLayerButtons();
   if (!sel) return;
   const label = document.createElement('span');
   label.className = 'lbl';
-  label.textContent = sel.native ? OBJ_KIND_LABEL[sel.native.kind] : (ANNO_KIND_LABEL[sel.anno.kind] || 'Item');
+  label.textContent = sel.group ? (sel.id ? `Group of ${sel.group.length}` : `${sel.group.length} objects`)
+    : sel.native ? OBJ_KIND_LABEL[sel.native.kind] : (ANNO_KIND_LABEL[sel.anno.kind] || 'Item');
   tools.appendChild(label);
   const button = (id, html, title, fn, disabled) => {
     const b = document.createElement('button');
@@ -7161,6 +7452,7 @@ function updateObjBar() {
     tools.appendChild(b);
     return b;
   };
+  if (sel.group) button('objGroup', groupLabel(sel), sel.id ? 'Ungroup (Ctrl+Shift+G)' : 'Group (Ctrl+G)', () => toggleGroup());
   button('objRotL', '⟲', 'Rotate 90° anticlockwise', () => rotateObjBy(-90), !canRotate(sel));
   button('objRotR', '⟳', 'Rotate 90° clockwise', () => rotateObjBy(90), !canRotate(sel));
   const sep = document.createElement('span');
@@ -7190,7 +7482,16 @@ function deleteObjSel() {
   const sel = currentObjSel();
   if (!sel || objState.busy) return;
   if (sel.native) { commitObjectEdit(sel.native, { del: true }); return; }
-  removeAnno(sel.anno);
+  if (sel.group) {
+    const item = state.pages[state.current];
+    const before = { annos: [...item.annos], retired: item.retired && [...item.retired] };
+    const natives = nativesOf(sel);
+    annosOf(sel).forEach(removeAnno);
+    objState.loose.delete(sel.id);
+    objState.sel = null;
+    if (natives.length) { commitObjectEdit(natives, { del: true }, null, { fail: () => Object.assign(item, before) }); return; }
+    item.groups = groupRecords();
+  } else removeAnno(sel.anno);
   drawLayer();
   drawTextHotspots();
   renderSelBar();
@@ -7210,30 +7511,88 @@ const rotMat = (deg) => {
 /** Turn by `deg` about (cx, cy), in view space. */
 const rotateAbout = (deg, cx, cy) => matMul(matMul([1, 0, 0, 1, -cx, -cy], rotMat(deg)), [1, 0, 0, 1, cx, cy]);
 
-/** A snapshot of the object's patch of page, to show the change until the page is redrawn. */
-function objGhost(o) {
-  const z = state.zoom, r = o.vr;
+/** A snapshot of the objects' patches of page, to show the change until the page is redrawn. */
+function objGhost(objs) {
+  const z = state.zoom;
+  const x0 = Math.min(...objs.map((o) => o.vr.x)), y0 = Math.min(...objs.map((o) => o.vr.y));
+  const r = {
+    x: x0, y: y0, rot: 0,
+    w: Math.max(...objs.map((o) => o.vr.x + o.vr.w)) - x0,
+    h: Math.max(...objs.map((o) => o.vr.y + o.vr.h)) - y0,
+  };
   const real = $('pageCanvas');
-  const dpr = (state.canvasCss && state.canvasCss.dpr) || 1;
+  const s = z * ((state.canvasCss && state.canvasCss.dpr) || 1);
   const c = document.createElement('canvas');
   c.className = 'obj-ghost';
-  c.width = Math.max(1, Math.round(r.w * z * dpr));
-  c.height = Math.max(1, Math.round(r.h * z * dpr));
+  c.width = Math.max(1, Math.round(r.w * s));
+  c.height = Math.max(1, Math.round(r.h * s));
   try {
-    c.getContext('2d').drawImage(real, r.x * z * dpr, r.y * z * dpr, r.w * z * dpr, r.h * z * dpr, 0, 0, c.width, c.height);
+    const ctx = c.getContext('2d');
+    for (const { vr } of objs) {
+      const w = Math.max(1, vr.w * s), h = Math.max(1, vr.h * s);
+      ctx.drawImage(real, vr.x * s, vr.y * s, w, h, (vr.x - r.x) * s, (vr.y - r.y) * s, w, h);
+    }
   } catch { /* an empty frame is still a fine preview */ }
-  placeBox(c, { ...r, rot: 0 });
+  placeBox(c, r);
+  c.style.transformOrigin = `${-r.x * z}px ${-r.y * z}px`;
   $('objLayer').appendChild(c);
   return c;
 }
 
-/** Show the ghost (and the frame) with the view-space change Mv applied. */
-function previewObj(ghost, o, Mv) {
-  const z = state.zoom;
-  ghost.style.transformOrigin = `${-o.vr.x * z}px ${-o.vr.y * z}px`;
-  ghost.style.transform = `matrix(${Mv[0]}, ${Mv[1]}, ${Mv[2]}, ${Mv[3]}, ${Mv[4] * z}, ${Mv[5] * z})`;
-  const frame = $('objLayer').querySelector('.obj-sel');
-  if (frame) placeBox(frame, movedFrame(objFrameOf({ native: o }), Mv));
+const ANNO_GEOMETRY = ['x', 'y', 'w', 'h', 'size', 'bl', 'hang', 'paraGap', 'markerW', 'rot'];
+
+/** Move an added item by the view-space change Mv, which turns by `deg` and scales by `k`. */
+function transformAnno(a, Mv, k = 1, deg = 0) {
+  const { vp0, vp1 } = objState.views;
+  const f = annoFrame(a);
+  let [cx, cy] = matApply(Mv, f.x + f.w / 2, f.y + f.h / 2);
+  if (IN_TEXT_SPACE.has(a.kind)) [cx, cy] = vp0.convertToViewportPoint(...vp1.convertToPdfPoint(cx, cy));
+  if (k !== 1) ANNO_GEOMETRY.slice(2, -1).forEach((p) => { if (Number.isFinite(a[p])) a[p] *= k; });
+  if (deg) a.rot = normDeg((a.rot || 0) + deg);
+  const b = annoBox(a);
+  a.x = cx - b.w / 2;
+  a.y = cy - b.h / 2;
+}
+
+/**
+ * Hold a page object or a group while a gesture changes it. show() previews a
+ * view-space change (with its scale and turn, which added items need apart),
+ * drop() puts everything back, commit() makes the last shown change real.
+ */
+function liftObj(t) {
+  const natives = nativesOf(t), annos = annosOf(t);
+  const frame0 = objFrameOf(t), z = state.zoom;
+  const saved = annos.map((a) => ANNO_GEOMETRY.map((p) => a[p]));
+  const ghost = natives.length ? objGhost(natives) : null;
+  let Mv = null;
+  const restore = () => annos.forEach((a, i) => ANNO_GEOMETRY.forEach((p, j) => {
+    if (saved[i][j] === undefined) delete a[p]; else a[p] = saved[i][j];
+  }));
+  return {
+    show(M, k = 1, deg = 0) {
+      Mv = M;
+      if (annos.length) {
+        restore();
+        annos.forEach((a) => transformAnno(a, M, k, deg));
+        drawLayer();
+      }
+      if (ghost) ghost.style.transform = `matrix(${M[0]}, ${M[1]}, ${M[2]}, ${M[3]}, ${M[4] * z}, ${M[5] * z})`;
+      $('objLayer').querySelectorAll('.obj-member').forEach((el) => el.remove());
+      const frame = $('objLayer').querySelector('.obj-sel');
+      if (frame) placeBox(frame, movedFrame(frame0, M));
+    },
+    drop() {
+      if (ghost) ghost.remove();
+      restore();
+      if (annos.length) drawLayer();
+      drawObjFrame();
+    },
+    commit() {
+      if (natives.length) { commitObjectEdit(natives, { M: viewToUser(Mv) }, ghost, { sel: t, fail: restore }); return; }
+      drawLayer();
+      drawTextHotspots();
+    },
+  };
 }
 
 /** The four corners of a frame, in view space: top-left, top-right, bottom-right, bottom-left. */
@@ -7286,22 +7645,17 @@ function followAnnoGesture() {
   window.addEventListener('pointercancel', done);
 }
 
-function startNativeDrag(e, o, onClick) {
+function startLiftDrag(e, t, onClick) {
   const z = state.zoom;
-  let moved = false, ghost = null, Mv = null;
+  let held = null;
   trackObjPointer(e, (dx, dy) => {
-    if (!moved && Math.hypot(dx, dy) < 4) return;
-    if (!moved) { moved = true; ghost = objGhost(o); }
-    Mv = [1, 0, 0, 1, dx / z, dy / z];
-    previewObj(ghost, o, Mv);
+    if (!held && Math.hypot(dx, dy) < 4) return;
+    if (!held) held = liftObj(t);
+    held.show([1, 0, 0, 1, dx / z, dy / z]);
   }, (cancelled) => {
-    if (!moved || cancelled) {
-      if (ghost) ghost.remove();
-      drawObjFrame();
-      if (!moved && !cancelled && onClick) onClick();
-      return;
-    }
-    commitObjectEdit(o, { M: viewToUser(Mv) }, ghost);
+    if (held && !cancelled) { held.commit(); return; }
+    if (held) held.drop(); else drawObjFrame();
+    if (!held && !cancelled && onClick) onClick();
   });
 }
 
@@ -7310,7 +7664,7 @@ function startObjMove(e, sel) {
   if (!sel || e.button !== 0 || objState.busy) return;
   e.preventDefault();
   e.stopPropagation();
-  if (sel.native) { startNativeDrag(e, sel.native); return; }
+  if (!sel.anno) { startLiftDrag(e, sel); return; }
   startDrag(e, sel.anno);
   followAnnoGesture();
 }
@@ -7321,33 +7675,32 @@ function startObjRotate(e, sel) {
   e.preventDefault();
   e.stopPropagation();
   if (sel.anno) { startRotate(e, sel.anno); followAnnoGesture(); return; }
-  const o = sel.native, f = objFrameOf(sel), z = state.zoom;
+  const f = objFrameOf(sel), z = state.zoom;
   const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
   const stage = $('stage').getBoundingClientRect();
   const angleAt = (x, y) => Math.atan2(y - (stage.top + cy * z), x - (stage.left + cx * z)) * 180 / Math.PI;
   const start = angleAt(e.clientX, e.clientY);
-  let ghost = null, delta = 0;
+  let held = null, delta = 0;
   const badge = document.createElement('div');
   badge.className = 'rot-badge';
   trackObjPointer(e, (dx, dy, ev) => {
-    if (!ghost) ghost = objGhost(o);
+    if (!held) held = liftObj(sel);
     let deg = f.rot + angleAt(ev.clientX, ev.clientY) - start;
     deg = ev.shiftKey ? Math.round(deg / 15) * 15
       : Math.abs(deg - Math.round(deg / 90) * 90) < 3 ? Math.round(deg / 90) * 90 : Math.round(deg);
     delta = deg - f.rot;
-    previewObj(ghost, o, rotateAbout(delta, cx, cy));
+    held.show(rotateAbout(delta, cx, cy), 1, delta);
     const frame = $('objLayer').querySelector('.obj-sel');
     if (frame) {
       badge.textContent = Math.round(normDeg(deg)) + '°';
       if (badge.parentNode !== frame) frame.appendChild(badge);
     }
   }, (cancelled) => {
-    if (cancelled || !ghost || Math.abs(delta) < 0.1) {
-      if (ghost) ghost.remove();
-      drawObjFrame();
+    if (cancelled || !held || Math.abs(delta) < 0.1) {
+      if (held) held.drop(); else drawObjFrame();
       return;
     }
-    commitObjectEdit(o, { M: viewToUser(rotateAbout(delta, cx, cy)) }, ghost);
+    held.commit();
   });
 }
 
@@ -7364,43 +7717,45 @@ function rotateObjBy(deg) {
     return;
   }
   const f = objFrameOf(sel);
-  commitObjectEdit(sel.native, { M: viewToUser(rotateAbout(deg, f.x + f.w / 2, f.y + f.h / 2)) });
+  const held = liftObj(sel);
+  held.show(rotateAbout(deg, f.x + f.w / 2, f.y + f.h / 2), 1, deg);
+  held.commit();
 }
 
 /**
  * A corner: stretch or shrink along the object's own axes, the opposite
- * corner pinned. Text, images and graphics keep their proportions.
+ * corner pinned. Text, images, graphics and groups holding any keep their
+ * proportions.
  */
 function startObjResize(e, sel, corner) {
   if (!sel || e.button !== 0 || objState.busy) return;
   e.preventDefault();
   e.stopPropagation();
   if (sel.anno) { startResize(e, sel.anno, corner); followAnnoGesture(); return; }
-  const o = sel.native, f = objFrameOf(sel), z = state.zoom;
+  const f = objFrameOf(sel), z = state.zoom;
   const t = f.rot * Math.PI / 180, c = Math.cos(t), s = Math.sin(t);
   const ex = corner.includes('e') ? 1 : -1, ey = corner.includes('s') ? 1 : -1;
   const cx = f.x + f.w / 2, cy = f.y + f.h / 2;
   // The pinned corner, in view space.
   const lx = -ex * f.w / 2, ly = -ey * f.h / 2;
   const ax = cx + lx * c - ly * s, ay = cy + lx * s + ly * c;
-  const uniform = o.kind !== 'path';
-  let ghost = null, Mv = null;
+  const uniform = membersOf(sel).some((m) => !m.native || m.native.kind !== 'path');
+  let held = null, Mv = null;
   trackObjPointer(e, (dx, dy) => {
-    if (!ghost) ghost = objGhost(o);
+    if (!held) held = liftObj(sel);
     const ux = (dx * c + dy * s) / z, uy = (-dx * s + dy * c) / z;
     const w = Math.max(2, f.w + ex * ux), h = Math.max(2, f.h + ey * uy);
     let fx = f.w > 0.5 ? w / f.w : 1, fy = f.h > 0.5 ? h / f.h : 1;
     if (uniform) { const k = Math.abs(fx - 1) >= Math.abs(fy - 1) ? fx : fy; fx = fy = k; }
     Mv = matMul(matMul(matMul(matMul([1, 0, 0, 1, -ax, -ay], rotMat(-f.rot)), [fx, 0, 0, fy, 0, 0]), rotMat(f.rot)), [1, 0, 0, 1, ax, ay]);
-    previewObj(ghost, o, Mv);
+    held.show(Mv, fx);
   }, (cancelled) => {
     const still = !Mv || (Math.abs(Mv[0] - 1) < 0.005 && Math.abs(Mv[3] - 1) < 0.005 && Math.abs(Mv[1]) < 0.005 && Math.abs(Mv[2]) < 0.005);
-    if (cancelled || !ghost || still) {
-      if (ghost) ghost.remove();
-      drawObjFrame();
+    if (cancelled || !held || still) {
+      if (held) held.drop(); else drawObjFrame();
       return;
     }
-    commitObjectEdit(o, { M: viewToUser(Mv) }, ghost);
+    held.commit();
   });
 }
 
@@ -7412,32 +7767,56 @@ function objPoints(o) {
   return boxQuad(o.box);
 }
 
-/** Rewrite the current page with one object changed, and show the result. */
-async function commitObjectEdit(o, edit, ghost) {
-  if (objState.busy) { if (ghost) ghost.remove(); return; }
+/** An object's bounds once the page-space change M is applied. */
+function movedBox(o, M) {
+  const b = quadBox(objPoints(o).map(([x, y]) => matApply(M, x, y)));
+  const d = o.kind === 'path' ? o.lw / 2 * Math.sqrt(Math.abs(M[0] * M[3] - M[1] * M[2])) : 0;
+  return { x0: b.x0 - d, y0: b.y0 - d, x1: b.x1 + d, y1: b.y1 + d };
+}
+
+/**
+ * Rewrite the current page with the same change made to one or more of its
+ * objects, and show the result. `sel` is what to select afterwards (the
+ * objects, unless told otherwise), `id` the group that copies go into, and
+ * `fail` undoes what the caller changed besides if the rewrite fails.
+ */
+async function commitObjectEdit(objs, edit, ghost, { sel, id = null, fail } = {}) {
+  objs = [].concat(objs);
+  if (objState.busy) { if (ghost) ghost.remove(); if (fail) fail(); return; }
   objState.busy = true;
   updateObjBar();
   const item = state.pages[state.current];
   const src = state.sources.get(item.srcId);
-  setStatus(edit.del ? 'Deleting…' : edit.how ? { front: 'Bringing to front…', back: 'Sending to back…', forward: 'Bringing forward…', backward: 'Sending backward…' }[edit.how] : 'Moving…');
+  setStatus(edit.del ? 'Deleting…' : edit.copy ? 'Duplicating…' : edit.how ? { front: 'Bringing to front…', back: 'Sending to back…', forward: 'Bringing forward…', backward: 'Sending backward…' }[edit.how] : 'Moving…');
   try {
-    const next = rewriteContent(objState.text, objState.scan, [{ obj: o, ...edit }]);
+    const next = rewriteContent(objState.text, objState.scan, objs.map((obj) => ({ obj, ...edit })));
     const out = await PDFDocument.create();
     const [pg] = await out.copyPages(src.libDoc, [item.srcIndex]);
     out.addPage(pg);
     pg.node.set(PDFName.of('Contents'), out.context.register(out.context.flateStream(latin1ToBytes(next))));
     const bytes = await out.save();
     const doc = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
-    const id = state.nextSrcId++;
-    state.sources.set(id, { bytes, doc, name: src.name, blank: src.blank, libDoc: out });
-    item.srcId = id;
+    const srcId = state.nextSrcId++;
+    state.sources.set(srcId, { bytes, doc, name: src.name, blank: src.blank, libDoc: out });
+    // Read off where everything lands before the page is replaced.
+    const moving = new Set(objs);
+    const part = (o) => ({ kind: o.kind, box: edit.M && moving.has(o) ? movedBox(o, edit.M) : o.box });
+    const groups = groupRecords((o) => (!moving.has(o) || edit.copy ? o.box : edit.del ? null : part(o).box)) || [];
+    if (edit.copy && id) groups.push({ id, parts: objs.map(part) });
+    item.groups = groups.length ? groups : undefined;
+    item.srcId = srcId;
     item.srcIndex = 0;
     objState.sel = null;
-    objState.want = edit.del ? null : { kind: o.kind, box: quadBox(objPoints(o).map(([x, y]) => matApply(edit.M || MAT_I, x, y))) };
+    objState.want = edit.del ? null : {
+      parts: (edit.copy || !sel ? objs : nativesOf(sel)).map(part),
+      annos: sel ? annosOf(sel) : [],
+      id: edit.copy ? id : (sel && sel.id) || null,
+    };
     await renderPage();
     renderThumbs();
   } catch (err) {
     console.error(err);
+    if (fail) { fail(); drawLayer(); drawTextHotspots(); }
     alert('Could not change that object: ' + err.message);
   } finally {
     objState.busy = false;
@@ -7461,6 +7840,12 @@ $('objLayer').addEventListener('pointerdown', (e) => {
   const hits = objHits(p.x, p.y);
   // A press inside the selection frame takes the selection, even off its ink.
   const inFrame = cur && e.target.closest('.obj-sel');
+  if (e.shiftKey && e.pointerType === 'mouse') {
+    e.preventDefault();
+    if (hits[0]) toggleInSelection(hits[0]);
+    return;
+  }
+  if (objState.marquee && !inFrame) { e.preventDefault(); startMarquee(e, p, hits[0] || null); return; }
   const target = (inFrame && cur) || (cur && hits.find((h) => sameObjTarget(h, cur))) || hits[0] || null;
   if (e.pointerType === 'mouse' || inFrame) e.preventDefault();
   if (!target) { selectObj(null); return; }
@@ -7469,11 +7854,14 @@ $('objLayer').addEventListener('pointerdown', (e) => {
   if (!wasSelected) selectObj(target);
   const cycle = () => {
     // Clicking the selected thing again reaches the one underneath it.
-    if (!wasSelected || hits.length < 2) return;
+    if (!wasSelected) return;
+    // A frame around several things also covers gaps and strangers: a click there picks what it hit.
+    if (target.group && !hits.some((h) => sameObjTarget(h, target))) { if (hits.length || !target.id) selectObj(hits[0] || null); return; }
+    if (hits.length < 2) return;
     const i = hits.findIndex((h) => sameObjTarget(h, target));
     selectObj(hits[(i + 1) % hits.length]);
   };
-  if (target.native) { startNativeDrag(e, target.native, cycle); return; }
+  if (!target.anno) { startLiftDrag(e, target, cycle); return; }
   startDrag(e, target.anno);
   const follow = () => { drawObjFrame(); if (target.anno.kind !== 'edit') drawObjBoxes(); };
   const done = (ev) => {
@@ -7493,7 +7881,7 @@ $('objLayer').addEventListener('pointermove', (e) => {
   if (!state.objMode || e.buttons || gestureActive || e.pointerType !== 'mouse') return;
   const p = objPoint(e);
   const top = objHits(p.x, p.y)[0] || null;
-  $('objLayer').style.cursor = top ? 'move' : '';
+  $('objLayer').style.cursor = top && !objState.marquee ? 'move' : '';
   if (!sameObjTarget(top, objState.hover) || (!top) !== (!objState.hover)) {
     objState.hover = top;
     drawObjFrame();
@@ -7513,17 +7901,32 @@ function nudgeObj(dx, dy) {
     drawLayer();
     return;
   }
-  const o = sel.native, z = state.zoom;
-  const n = objState.nudge || (objState.nudge = { o, dx: 0, dy: 0, ghost: objGhost(o), timer: 0 });
-  if (n.o !== o) return;
+  const n = objState.nudge || (objState.nudge = { t: sel, dx: 0, dy: 0, held: liftObj(sel), timer: 0 });
+  if (!sameObjTarget(n.t, sel)) return;
   n.dx += dx;
   n.dy += dy;
-  previewObj(n.ghost, o, [1, 0, 0, 1, n.dx, n.dy]);
+  n.held.show([1, 0, 0, 1, n.dx, n.dy]);
   clearTimeout(n.timer);
   n.timer = setTimeout(() => {
     objState.nudge = null;
-    commitObjectEdit(o, { M: viewToUser([1, 0, 0, 1, n.dx, n.dy]) }, n.ghost);
+    n.held.commit();
   }, 350);
+}
+
+/** The added items of a group change layer together, keeping their order among themselves. */
+function restackAnnos(items, how) {
+  if (!items.length) return false;
+  if (how === 'forward' || how === 'backward') {
+    items.forEach((a) => reorderAnno(a, how));
+    return true;
+  }
+  const rest = pageItems().filter((a) => !items.includes(a)).map(layerOf);
+  const own = [...new Set(items.map(layerOf))].sort((p, q) => p - q);
+  const top = Math.max(PAGE_LAYER, ...rest), bottom = Math.min(PAGE_LAYER, ...rest);
+  if (how === 'front' ? own[0] > top : own[own.length - 1] < bottom) return false;
+  const first = how === 'front' ? top + 1 : bottom - own.length;
+  items.map((a) => first + own.indexOf(layerOf(a))).forEach((n, i) => setLayer(items[i], n));
+  return true;
 }
 
 /**
@@ -7536,6 +7939,17 @@ function restackObj(how) {
   if (!sel || objState.busy) return;
   if (sel.anno) {
     if (reorderAnno(sel.anno, how)) { drawLayer(); drawTextHotspots(); renderSelBar(); }
+    return;
+  }
+  if (sel.group) {
+    const natives = nativesOf(sel);
+    const spot = natives.length ? restackGroupPlace(objState.scan, natives, how, objState.list) : null;
+    const items = annosOf(sel);
+    const layers = items.map((a) => a.layer);
+    const moved = restackAnnos(items, how);
+    const fail = () => items.forEach((a, i) => { if (layers[i] === undefined) delete a.layer; else a.layer = layers[i]; });
+    if (spot) commitObjectEdit(spot.movers, { place: spot.place, how }, null, { sel, fail });
+    else if (moved) { drawLayer(); drawTextHotspots(); } else setStatus('Already there: nothing it overlaps is in the way.');
     return;
   }
   const place = restackPlace(objState.scan, sel.native, how, objState.list);
@@ -7557,6 +7971,11 @@ function objKeydown(e) {
     return true;
   }
   if (!sel || objState.busy) return false;
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'g') {
+    e.preventDefault();
+    if (e.shiftKey) ungroupSelection(); else groupSelection();
+    return true;
+  }
   const how = layerKey(e);
   if (how) {
     e.preventDefault();
@@ -7703,7 +8122,9 @@ $('viewer').addEventListener('drop', (e) => {
  * copy on the page being viewed, stepped down and right when it lands on the
  * page it came from, and selects it. The page's own objects copy too: a text
  * line becomes an editable text box with the same look; a shape, image or
- * graphic is copied as a picture, rendered crisply from the page.
+ * graphic is copied as a picture, rendered crisply from the page. A group
+ * copies as its text boxes and added items plus one picture of the rest, and
+ * is a group again once pasted.
  */
 const clip = { item: null, label: '', page: -1, pastes: 0 };
 const PASTE_STEP = 12;   // pt, like Word's paste offset
@@ -7721,6 +8142,7 @@ function copyTarget() {
 /** A free-standing copy of an added item. An edit box lets go of the original lines it replaced. */
 function copyOfAnno(a) {
   const c = structuredClone(a);
+  delete c.group;
   if (c.kind === 'edit') { c.lines = []; c.original = c.text; }
   return c;
 }
@@ -7766,8 +8188,9 @@ async function copySelection() {
   const t = copyTarget();
   if (!t) return;
   if (t.anno) { setClip(copyOfAnno(t.anno), clipLabel(t.anno)); return; }
-  const o = t.native;
   if (objState.busy) return;
+  if (t.group) { await copyGroup(t); return; }
+  const o = t.native;
   if (o.kind === 'text') {
     const a = editFromNativeText(o);
     if (a) { setClip(a, 'text'); return; }
@@ -7781,9 +8204,107 @@ async function copySelection() {
   }
 }
 
+/** The given page objects drawn alone, with nothing else of the page, as one picture item in their place. */
+async function nativesPicture(objs) {
+  const item = state.pages[state.current];
+  const src = state.sources.get(item.srcId);
+  const keep = new Set(objs);
+  const text = rewriteContent(objState.text, objState.scan, objState.scan.objects.filter((o) => !keep.has(o)).map((obj) => ({ obj, del: true })));
+  const out = await PDFDocument.create();
+  const [pg] = await out.copyPages(src.libDoc, [item.srcIndex]);
+  out.addPage(pg);
+  pg.node.set(PDFName.of('Contents'), out.context.register(out.context.flateStream(latin1ToBytes(text))));
+  const doc = await pdfjsLib.getDocument({ data: await out.save() }).promise;
+  try {
+    const page = await doc.getPage(1);
+    const pad = 1;
+    const x = Math.min(...objs.map((o) => o.vr.x)) - pad, y = Math.min(...objs.map((o) => o.vr.y)) - pad;
+    const w = Math.max(...objs.map((o) => o.vr.x + o.vr.w)) + pad - x, h = Math.max(...objs.map((o) => o.vr.y + o.vr.h)) + pad - y;
+    const s = Math.min(8, Math.max(2, 2400 / Math.max(w, h, 1)));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.ceil(w * s));
+    c.height = Math.max(1, Math.ceil(h * s));
+    const viewport = page.getViewport({ scale: s, rotation: item.rotation, offsetX: -x * s, offsetY: -y * s });
+    await page.render({ canvasContext: c.getContext('2d'), viewport, background: 'rgba(0,0,0,0)' }).promise;
+    return { kind: 'image', x, y, w, h, dataUrl: c.toDataURL('image/png'), mime: 'image/png' };
+  } finally {
+    doc.destroy();
+  }
+}
+
+async function copyGroup(t) {
+  setStatus('Copying…');
+  try {
+    const items = [], rest = [];
+    for (const o of nativesOf(t)) {
+      const a = o.kind === 'text' ? editFromNativeText(o) : null;
+      if (a) items.push(a); else rest.push(o);
+    }
+    if (rest.length) items.unshift(await nativesPicture(rest));
+    items.push(...stackingOrder(annosOf(t)).map(copyOfAnno));
+    setClip({ kind: 'group', items, grouped: !!t.id }, t.id ? 'group' : `${t.group.length} objects`);
+  } catch (err) {
+    console.error(err);
+    setStatus('Could not copy those objects: ' + err.message);
+  }
+}
+
+function pasteGroup() {
+  const items = structuredClone(clip.item.items);
+  const item = state.pages[state.current];
+  const step = clip.page === state.current ? PASTE_STEP * ++clip.pastes : 0;
+  items.forEach((a) => { a.x += step; a.y += step; });
+  // Shift them together, so the group stays in one piece on a smaller page.
+  const turned = item.rotation % 180 !== 0;
+  for (const [axis, side] of [['x', 'w'], ['y', 'h']]) {
+    const over = items.map((a) => {
+      const wide = (axis === 'x') !== (turned && !IN_TEXT_SPACE.has(a.kind));
+      return a[axis] + annoBox(a)[side] - (wide ? state.pageWidth : state.pageHeight);
+    });
+    const shift = Math.min(Math.max(0, ...over), Math.max(0, Math.min(...items.map((a) => a[axis]))));
+    items.forEach((a) => { a[axis] -= shift; });
+  }
+  const id = clip.item.grouped && items.length > 1 ? newGroupId() : null;
+  if (id) items.forEach((a) => { a.group = id; });
+  closeTextEditor();
+  item.annos.push(...items);
+  drawLayer();
+  drawTextHotspots();
+  if (state.objMode) selectObj(groupTarget(items.map((a) => ({ anno: a })), id));
+  setStatus(`Pasted ${clip.label} on page ${state.current + 1}. Drag it where you want it.`);
+}
+
+/** Duplicate a group or several picked things: the page's own objects are copied inside the page, not as pictures. */
+function duplicateGroup(t) {
+  if (objState.busy) return;
+  const item = state.pages[state.current];
+  const { vp1 } = objState.views;
+  const f = objFrameOf(t);
+  const Mv = [1, 0, 0, 1, f.x + f.w + PASTE_STEP > vp1.width ? -PASTE_STEP : PASTE_STEP, f.y + f.h + PASTE_STEP > vp1.height ? -PASTE_STEP : PASTE_STEP];
+  const id = t.id ? newGroupId() : null;
+  const copies = annosOf(t).map((a) => {
+    const c = copyOfAnno(a);
+    transformAnno(c, Mv);
+    if (id) c.group = id;
+    return c;
+  });
+  item.annos.push(...copies);
+  const sel = groupTarget(copies.map((a) => ({ anno: a })), id);
+  const natives = nativesOf(t);
+  if (natives.length) {
+    commitObjectEdit(natives, { M: viewToUser(Mv), copy: true }, null,
+      { sel, id, fail: () => { item.annos = item.annos.filter((a) => !copies.includes(a)); } });
+    return;
+  }
+  drawLayer();
+  drawTextHotspots();
+  selectObj(sel);
+}
+
 function pasteClip() {
   if (!clip.item) { setStatus('Nothing to paste yet: select an item and click Copy.'); return; }
   if (!requireDoc()) return;
+  if (clip.item.kind === 'group') { pasteGroup(); return; }
   const a = structuredClone(clip.item);
   // On the page it came from, each paste steps further so the copies do not pile up.
   if (clip.page === state.current) {
@@ -7818,7 +8339,9 @@ function pasteClip() {
 
 /** Copy the selection and paste it at once, a step down and right. */
 async function duplicateSelection() {
-  if (!copyTarget()) return;
+  const t = copyTarget();
+  if (!t) return;
+  if (t.group) { duplicateGroup(t); return; }
   const before = clip.item;
   await copySelection();
   if (clip.item !== before) pasteClip();

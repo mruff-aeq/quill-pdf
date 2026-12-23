@@ -40,6 +40,8 @@ Click **Edit object**. Now anything on page can be grabbed. Text line. Shape. Li
 - Drag thing itself also move. ⟲ ⟳ buttons turn 90°. Delete key also remove.
 - Thing hide behind other thing? ▲ ▼ ⤒ ⤓, or Bring to front / Send to back, or Ctrl+] Ctrl+[. Page thing step in front of (or behind) next thing it touch. Added thing change layer number, same as always.
 - Things stacked? Click again. Get thing underneath.
+- Many thing act like one? Turn on **Group select**. Drag mouse over area. Everything fully inside get picked. Click **Group** under frame. Now one thing: move, resize, rotate, delete together. Click **Ungroup**, many thing again.
+- Shift+click add or remove one thing. Ctrl+G group. Ctrl+Shift+G ungroup. Group live while file open, not saved inside PDF.
 - Arrow keys nudge. Shift nudge more.
 - Real change inside PDF, not paint on top. Deleted text gone from file.
 - On phone: tap to pick, then drag inside box.
