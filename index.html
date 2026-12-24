@@ -595,6 +595,8 @@ window.__pending = null;
     .cpanel, .cpanel:not(.active) { display: flex; flex-wrap: nowrap; overflow-x: auto; gap: 6px; padding: 6px 10px; min-height: 48px; border: 0; align-items: center; scrollbar-width: none; }
     .cpanel::-webkit-scrollbar { display: none; }
     .cpanel .hint { white-space: nowrap; }
+    .cpanel > .tb { flex: none; }
+    #objHint { flex: 1 1 0; min-width: 70px; white-space: normal; line-height: 1.25; }
     /* The strip scrolls sideways as one piece: the tools keep their full
      * width instead of shrinking under the Exit button, which stays pinned
      * at the right edge. */
@@ -613,7 +615,7 @@ window.__pending = null;
     .obj-sel.tight-r .obj-dup { right: 26px; top: -40px; }
     .obj-sel.tight-r .obj-png { right: 58px; top: -40px; }
     .obj-sel.tight-l .move-handle { left: -6px; top: -40px; }
-    #btnEditDone, #btnObjDone { position: sticky; right: -10px; flex: none; margin-left: 0; background: #fff; box-shadow: -8px 0 8px #fff; }
+    #btnEditDone, #btnObjDone, #btnSelDone { position: sticky; right: -10px; flex: none; margin-left: 0; background: #fff; box-shadow: -8px 0 8px #fff; }
     .tb, .et-tools .tb, .et-tools .tb-swatch { height: 34px; min-width: 34px; }
     .et-tools select, .et-tools input[type=number] { height: 34px; }
     .cpanel .spacer { display: none; }
@@ -7636,7 +7638,8 @@ function updateObjBar() {
   tools.textContent = '';
   const sel = state.objMode ? currentObjSel() : null;
   $('objHint').classList.toggle('hidden', !!sel);
-  $('objHint').textContent = objState.marquee ? OBJ_GROUP_HINT : OBJ_HINT;
+  $('objHint').textContent = matchMedia('(max-width: 768px)').matches
+    ? (objState.marquee ? 'Drag around objects' : 'Tap an object') : objState.marquee ? OBJ_GROUP_HINT : OBJ_HINT;
   updateLayerButtons();
   if (!sel) return;
   const label = document.createElement('span');
