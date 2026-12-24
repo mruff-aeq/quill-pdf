@@ -233,7 +233,7 @@ window.__pending = null;
   @media (min-width: 769px) and (max-width: 1000px) { :root { --ribbon-h: 116px; } }
   .cpanel > .et-tools { flex: 1 1 0; min-width: 0; }
   .cpanel > .spacer { display: none; }
-  #btnEditDone, #btnObjDone { margin-left: auto; }
+  #btnEditDone, #btnObjDone, #btnSelDone { margin-left: auto; }
   /* Edit-object mode: a picking surface over the whole page. */
   #objLayer { position: absolute; inset: 0; display: none; z-index: 4; touch-action: manipulation; }
   body.obj-mode #objLayer { display: block; }
@@ -4699,7 +4699,7 @@ function requireDoc() {
 
 function addAnno(a) {
   state.pages[state.current].annos.push(a);
-  selectAnno(a);
+  if (state.objMode) selectObj({ anno: a }); else selectAnno(a);
   drawLayer();
   renderPage();
 }
@@ -5062,10 +5062,34 @@ function renderSelBar() {
 
   button('<svg class="ic"><use href="#i-copy"/></svg> Copy', 'Copy this item (Ctrl+C)', false, () => copySelection());
   button('Delete', 'Delete this item (Del)', false, () => removeAnno(a));
+  const done = document.createElement('button');
+  done.className = 'tb';
+  done.id = 'btnSelDone';
+  done.textContent = 'Done';
+  done.title = 'Let go of this item (Esc, or click away from it)';
+  done.onclick = deselectAnno;
+  add(done);
 }
-$('layer').addEventListener('pointerdown', (e) => {
-  if (e.target === $('layer')) { state.activeAnno = null; drawLayer(); renderSelBar(); }
-});
+
+/** Let go of the selected item, which also closes its Format strip. */
+function deselectAnno() {
+  if (state.objMode) { selectObj(null); return; }
+  if (!state.activeAnno) return;
+  state.activeAnno = null;
+  drawLayer();
+  drawTextHotspots();
+  renderSelBar();
+}
+
+// A click anywhere off the selected item lets go of it. Edit object and an open
+// text box see to their own clicks, and a marker stroke selects what it drew.
+$('viewer').addEventListener('click', (e) => {
+  if (!state.activeAnno || state.objMode || state.markMode || editor) return;
+  if (e.target.closest('.anno') || performance.now() - gestureEndedAt < 80) return;
+  // In Edit text a click on bare paper starts a text box; this one only meant "done".
+  if (e.target.closest('.tsurface')) e.stopPropagation();
+  deselectAnno();
+}, true);
 
 /* ---------- Page operations ---------- */
 function rotatePage(i, delta) {
@@ -8833,6 +8857,11 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && state.markMode) {
     e.preventDefault();
     setMarkMode(null);
+    return;
+  }
+  if (e.key === 'Escape' && state.activeAnno) {
+    e.preventDefault();
+    deselectAnno();
     return;
   }
   if (e.key === 'Escape' && state.editMode) {
