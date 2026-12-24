@@ -3201,7 +3201,7 @@ async function bakeDocument() {
     const gone = new Map();
     const bytes = await buildPdf(state.pages, gone);
     const doc = await openPdf(bytes.slice()).promise;
-    const name = state.sources.get(state.pages[0].srcId).name;
+    const name = docName();
 
     const srcId = state.nextSrcId++;
     state.sources.clear();
@@ -5622,6 +5622,25 @@ function addLinkAnnot(doc, page, pts, url) {
   page.node.addAnnot(doc.context.register(annot));
 }
 
+/** The name of the file being worked on: the first one opened that is not an inserted blank page. */
+function docName() {
+  const all = [...state.sources.values()];
+  return (all.find((s) => !s.blank) || all[0]).name;
+}
+
+/**
+ * What to call a download: the file's own name with `tag` at the end. A name
+ * that already ends in it is numbered instead: x-quill-edited.pdf, then
+ * x-quill-edited_1.pdf, then _2. The " (1)" browsers add to a repeated
+ * download counts as a number too.
+ */
+function downloadName(tag, ext = 'pdf') {
+  const base = docName().replace(/\.pdf$/i, '').trim();
+  const m = base.match(new RegExp(`^(.*?)${tag.replace(/-/g, '[-_ ]')}(?:_(\\d+))?(?: ?\\((\\d+)\\))?$`, 'i'));
+  if (m) return `${m[1]}${tag}_${Math.max(+m[2] || 0, +m[3] || 0) + 1}.${ext}`;
+  return `${base ? base + '-' : ''}${tag}.${ext}`;
+}
+
 function downloadBytes(bytes, name) {
   const blob = new Blob([bytes], { type: 'application/pdf' });
   const a = document.createElement('a');
@@ -5634,17 +5653,19 @@ function downloadBytes(bytes, name) {
 $('btnSave').onclick = async () => {
   if (!requireDoc()) return;
   const btn = $('btnSave');
+  const face = btn.innerHTML;
   btn.disabled = true;
-  btn.textContent = 'Saving…';
+  btn.querySelector('span').textContent = 'Saving…';
   try {
     const bytes = await buildPdf(state.pages);
-    downloadBytes(bytes, 'quill-edited.pdf');
-    setStatus(`Saved ${state.pages.length} page(s), ${(bytes.length / 1024).toFixed(0)} KB.`);
+    const name = downloadName('quill-edited');
+    downloadBytes(bytes, name);
+    setStatus(`Saved ${name}: ${state.pages.length} page(s), ${(bytes.length / 1024).toFixed(0)} KB.`);
   } catch (err) {
     alert('Could not save: ' + err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Save PDF';
+    btn.innerHTML = face;
   }
 };
 
@@ -5673,7 +5694,7 @@ $('btnExtract').onclick = async () => {
 
   try {
     const bytes = await buildPdf(wanted.map((i) => state.pages[i]));
-    downloadBytes(bytes, 'quill-extract.pdf');
+    downloadBytes(bytes, downloadName('quill-extract'));
     setStatus(`Extracted ${wanted.length} page(s).`);
   } catch (err) {
     alert('Could not extract: ' + err.message);
@@ -8341,7 +8362,7 @@ $('btnExtract2').onclick = async () => {
     const blob = new Blob([chunks.join('\n\n')], { type: 'text/plain;charset=utf-8' });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'quill-text.txt';
+    a.download = downloadName('quill-text', 'txt');
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 2000);
     setStatus(`Extracted text from ${state.pages.length} page(s).`);
