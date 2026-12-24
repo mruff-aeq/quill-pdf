@@ -532,9 +532,20 @@ window.__pending = null;
   .tinplace {
     position: absolute; pointer-events: auto; margin: 0; padding: 0; border: 0; border-radius: 0; background: transparent;
     outline: 1px dashed var(--accent); outline-offset: 2px; box-shadow: none; resize: none; overflow: hidden;
-    white-space: pre-wrap; overflow-wrap: break-word; min-width: 0;
+    min-width: 0; cursor: text; user-select: text; -webkit-user-select: text; -webkit-text-size-adjust: none; text-size-adjust: none;
   }
-  .tinplace::placeholder { color: rgba(16,24,40,.4); }
+  /* One block per line as laid out, so what is typed into breaks and sits just as it will be saved. */
+  .tinplace .ln { white-space: pre; }
+  .tinplace .mark { display: inline-block; line-height: 0; position: relative; }
+  /* While an input method is part-way through a word the browser owns the line, so let it wrap. */
+  .tinplace.composing .ln { white-space: pre-wrap; overflow-wrap: break-word; height: auto !important; }
+  /* Where typing goes: a caret that is easy to spot, on a tinted line. */
+  .tcaret, .tcaret-line { position: absolute; pointer-events: none; display: none; }
+  .tcaret { width: 2px; margin-left: -1px; background: #0b57d0; border-radius: 1px; animation: tcaret 1.06s steps(1) infinite; }
+  .tcaret-line { left: 0; right: 0; background: rgba(11,87,208,.1); box-shadow: -4px 0 0 #0b57d0; }
+  @keyframes tcaret { 50% { opacity: 0; } }
+  .tinplace.own-caret { caret-color: transparent; }
+  .tinplace.blank::before { content: attr(data-placeholder); position: absolute; white-space: pre; color: rgba(16,24,40,.4); pointer-events: none; }
   .lnk { pointer-events: auto; cursor: pointer; }
   .link-badge {
     position: absolute; top: -9px; left: -9px; width: 18px; height: 18px; border-radius: 50%;
@@ -1908,8 +1919,9 @@ const BULLET_RE = /^• /;
  */
 function layoutEdit(a) {
   const rich = !!(a.spans && a.spans.length);
-  const run = (size) => {
-    const lead = size * (a.leading || 1.2);
+  // `pitch` is the font size the line spacing goes by.
+  const run = (size, pitch = size) => {
+    const lead = pitch * (a.leading || 1.2);
     const measure = (t) => textWidth(t, size, a);
     // Bullet text hangs where the PDF put it, else at a sensible default.
     const hang = a.hang || Math.max(size * 1.1, measure(BULLET) + size * 0.5);
@@ -1919,31 +1931,40 @@ function layoutEdit(a) {
     const lines = [];
     let paraAt = 0, gaps = 0;
     String(a.text).split('\n').forEach((para, p) => {
-      if (p && a.paraGap) gaps += a.paraGap;
+      if (p && a.gaps) gaps += (a.gaps[p] || 0) * pitch / a.size;
       const bullet = BULLET_RE.test(para);
       const indent = bullet ? hang : 0;
       const body = bullet ? para.slice(2) : para;
       const bodyAt = paraAt + (bullet ? 2 : 0);
       const width = (from, to) => rich ? richWidth(a, bodyAt + from, bodyAt + to, size) : measure(body.slice(from, to));
-      wrapOffsets(body, a.w - indent, width).forEach(({ start, end }, i) => {
+      wrapOffsets(body, a.w - indent + 0.5, width).forEach(({ start, end }, i) => {
         const text = body.slice(start, end);
         const w = width(start, end);
         const room = a.w - indent;
         const dx = indent + (a.align === 'center' ? (room - w) / 2 : a.align === 'right' ? room - w : 0);
         const offs = [];
         for (let k = start; k < end; k++) offs.push(bodyAt + k);
-        const ln = { text, w, dx, offs, bl: size * 0.82 + lines.length * lead + gaps };
+        const ln = {
+          text, w, dx, offs, bl: pitch * 0.82 + lines.length * lead + gaps,
+          para: p, from: i ? bodyAt + start : paraAt, to: bodyAt + end, paraEnd: paraAt + para.length,
+        };
         if (bullet && i === 0) ln.mdx = dx - hang;
         lines.push(ln);
       });
       paraAt += para.length + 1;
     });
-    const lastBl = lines.length ? lines[lines.length - 1].bl : size * 0.82;
-    return { size, msize, lead, lines, height: lastBl - size * 0.82 + size * 1.06 };
+    const lastBl = lines.length ? lines[lines.length - 1].bl : pitch * 0.82;
+    return { size, msize, lead, lines, height: lastBl - pitch * 0.82 + pitch * 1.06 };
   };
   let L = run(a.size);
   if (a.autoFit) {
     const floor = minFitSize(a.size);
+    // A substitute font that runs a little wide wraps where the original did
+    // not. Slightly smaller letters on unmoved lines usually settle that.
+    for (let z = a.size * 0.98; L.height > a.h + 0.5 && z >= a.size * 0.85; z -= a.size * 0.02) {
+      const same = run(z, a.size);
+      if (same.height <= a.h + 0.5) return same;
+    }
     while (L.height > a.h + 0.5 && L.size > floor) {
       L = run(Math.max(floor, L.size - Math.max(0.2, L.size * 0.04)));
     }
@@ -2390,15 +2411,18 @@ function blockFromLines(lines, pitch) {
   };
   // A line that opens with a list marker always starts a new bullet item.
   let text = bulletise(first, 0);
+  const pitchAt = (i) => (lines[i].y + lines[i].bl) - (lines[i - 1].y + lines[i - 1].bl);
+  const tightest = Math.min(...lines.slice(1).map((_, i) => pitchAt(i + 1)));
   const wrapPitches = [], paraPitches = [];
   for (let i = 1; i < n; i++) {
     const prev = lines[i - 1];
     const cur = lines[i].text;
     const word = cur.trim().split(/\s+/)[0];
-    const wrapped = !LIST_MARKER.test(cur) &&
+    // Extra space above a line means a new paragraph, however full the line before it.
+    const wrapped = !LIST_MARKER.test(cur) && pitchAt(i) <= tightest * 1.12 &&
       prev.w + textWidth(' ' + word, prev.size, style) > blockW + 0.5 &&
       (!/^[A-Z0-9]/.test(word) || prev.w >= blockW * 0.9);
-    (wrapped ? wrapPitches : paraPitches).push((lines[i].y + lines[i].bl) - (prev.y + prev.bl));
+    (wrapped ? wrapPitches : paraPitches).push(pitchAt(i));
     if (wrapped) {
       const sep = /-$/.test(prev.text) ? '' : ' ';
       const lead = cur.length - cur.trimStart().length;
@@ -2422,15 +2446,17 @@ function blockFromLines(lines, pitch) {
   const hang = indents.length ? indents[Math.floor(indents.length / 2)] : 0;
   const markerWs = lines.map((l) => l.markerW).filter((v) => v > 0).sort((a, b) => a - b);
   const markerW = markerWs.length ? markerWs[Math.floor(markerWs.length / 2)] : 0;
-  // Line pitch inside a paragraph, and the extra space Word-style documents
-  // put before each new paragraph or list item; both are kept on edit.
+  // Line pitch inside a paragraph, and the extra space above each paragraph
+  // or list item, as the document has it; both are kept on edit.
   const median = (v) => { const a = [...v].sort((x, y) => x - y); return a.length ? a[Math.floor(a.length / 2)] : 0; };
-  const basePitch = wrapPitches.length ? median(wrapPitches) : (paraPitches.length ? median(paraPitches) : pitch);
-  const paraGap = wrapPitches.length && paraPitches.length ? Math.max(0, median(paraPitches) - basePitch) : 0;
+  const basePitch = wrapPitches.length ? median(wrapPitches) : (paraPitches.length ? Math.min(...paraPitches) : pitch);
+  const gaps = [0, ...paraPitches.map((v) => v - basePitch)];
+  // At least as tall as the text laid out this way, or shrink-to-fit would start at once.
+  const tall = (n - 1 - paraPitches.length) * basePitch + paraPitches.reduce((p, q) => p + q, 0) + size * 1.06;
 
   return {
-    lines, text, size, align, spans: richSpans, hang, paraGap, markerW,
-    x, y: first.y, w: right - x, h: (last.y + last.h) - first.y,
+    lines, text, size, align, spans: richSpans, hang, gaps, markerW,
+    x, y: first.y + first.bl - size * 0.82, w: right - x, h: Math.max(tall, (last.y + last.h) - first.y),
     leading: n > 1 && basePitch ? basePitch / size : 1.2,
     family: style.family,
     bold: style.bold,
@@ -2479,7 +2505,7 @@ function editFromBlock(b) {
     italic: b.italic,
     spans: b.spans && b.spans.length ? b.spans : undefined,
     hang: b.hang || undefined,
-    paraGap: b.paraGap || undefined,
+    gaps: b.gaps && b.gaps.some((g) => Math.abs(g) > 0.01) ? b.gaps : undefined,
     markerW: b.markerW || undefined,
     underline: false,
     color: b.color,
@@ -2514,17 +2540,34 @@ function richWidth(a, from, to, size) {
   return w;
 }
 
-/** Give [s, e) the style it has at s with `key` flipped to `val`. */
-function setStyleRange(a, s, e, key, val) {
-  const base = styleAt(a, s);
-  const out = [];
+/** The stretches of [s, e) that share one style and link, in order. */
+function styleRuns(a, s, e) {
+  const cuts = new Set([s, e]);
+  for (const r of [...(a.spans || []), ...(a.links || [])]) for (const o of [r.start, r.end]) if (o > s && o < e) cuts.add(o);
+  const at = [...cuts].sort((x, y) => x - y);
+  return at.slice(0, -1).map((start, i) => {
+    const st = styleAt(a, start);
+    return { start, end: at[i + 1], bold: !!st.bold, italic: !!st.italic, link: (a.links || []).find((l) => start >= l.start && start < l.end) || null };
+  });
+}
+
+/** Give [s, e) the styles named in `set` ({ bold, italic }), leaving the others as they are. */
+function setStyleRange(a, s, e, set) {
+  const spans = [];
   for (const sp of a.spans || []) {
-    if (sp.end <= s || sp.start >= e) { out.push(sp); continue; }
-    if (sp.start < s) out.push({ ...sp, end: s });
-    if (sp.end > e) out.push({ ...sp, start: e });
+    if (sp.start < s) spans.push({ ...sp, end: Math.min(sp.end, s) });
+    if (sp.end > e) spans.push({ ...sp, start: Math.max(sp.start, e) });
   }
-  out.push({ start: s, end: e, bold: key === 'bold' ? val : !!base.bold, italic: key === 'italic' ? val : !!base.italic });
-  return out.sort((x, y) => x.start - y.start);
+  for (const { start, end, bold, italic } of styleRuns(a, s, e)) spans.push({ start, end, bold, italic, ...set });
+  // Neighbours that match become one, and what matches the box needs no span.
+  const out = [];
+  for (const sp of spans.sort((x, y) => x.start - y.start)) {
+    if (sp.bold === !!a.bold && sp.italic === !!a.italic) continue;
+    const last = out[out.length - 1];
+    if (last && last.end === sp.start && last.bold === sp.bold && last.italic === sp.italic) last.end = sp.end;
+    else out.push(sp);
+  }
+  return out;
 }
 
 /** Greedy word wrap over offsets of `body`; `width(from, to)` measures a slice. */
@@ -3626,7 +3669,7 @@ function beginLineEdit(line, maxW) {
 }
 
 /* ---------- In-place text editor ----------
- * The clicked box turns into a transparent textarea at the same spot, in the
+ * The clicked box turns into an editable surface at the same spot, in the
  * same font, size, colour, alignment and spacing, so you type on the page
  * itself. The formatting controls live in the edit-mode banner. Every change
  * re-lays the box out immediately; on close the exact export layout takes over.
@@ -3641,7 +3684,7 @@ const ICONS = {
 };
 
 /**
- * Toggle bullets on every paragraph the textarea selection touches: if all of
+ * Toggle bullets on every paragraph the selection touches: if all of
  * them are already bullets they lose the marker, otherwise they all gain one.
  * Returns the new text, the selection mapped onto it, and the splices made
  * (positions in the old text) so link ranges can follow.
@@ -3770,21 +3813,352 @@ function closeTextEditor() {
   if (editor) editor.finish();
 }
 
+/* ---------- The typing surface ----------
+ * An editable element that shows a text box as it really looks: bold, italic,
+ * links, bullets and line breaks all come from layoutEdit(), the same layout
+ * the page and the saved PDF use. It stands in for a <textarea>, so it has
+ * `value`, `selectionStart`, `selectionEnd` and `setSelectionRange`, all in
+ * offsets into a.text.
+ *
+ * The text in `a` is the truth and the element is redrawn from it after every
+ * change. The one exception is an input method composing a word (which is how
+ * phone keyboards type): the browser then edits the element itself, and the
+ * text is read back from it.
+ *
+ * `onEdit(at, del, text)` is asked to make a change; `onRead(text)` reports
+ * text the browser changed.
+ */
+function richInput(a, { onEdit, onRead }) {
+  const el = document.createElement('div');
+  el.className = 'tinplace';
+  el.contentEditable = 'true';
+  el.spellcheck = false;
+  el.setAttribute('role', 'textbox');
+  el.setAttribute('aria-multiline', 'true');
+  el.dataset.placeholder = 'Type your text…';
+  let sel = { anchor: 0, focus: 0 };   // the last selection, kept while the focus is in the toolbar
+  let drawn = '';
+  let composing = false;
+
+  const textBefore = (block, node, off) => {
+    const r = document.createRange();
+    r.setStart(block, 0);
+    r.setEnd(node, off);
+    return r.toString().length;
+  };
+  const offsetOf = (node, off) => {
+    if (node === el) {
+      const next = el.childNodes[off];
+      return next ? next._from || 0 : read().length;
+    }
+    let block = node;
+    while (block.parentNode !== el) block = block.parentNode;
+    return (block._from || 0) + textBefore(block, node, off);
+  };
+  const pointAt = (o) => {
+    const blocks = [...el.children];
+    // The end of a wrapped line is the start of the next one; the end of a paragraph is its own.
+    const block = blocks.find((b) => o >= b._from && (o < b._to || (o === b._to && b._last))) || blocks[blocks.length - 1];
+    if (!block) return [el, 0];
+    let left = Math.max(0, o - block._from);
+    const walk = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+    let node = null;
+    while (walk.nextNode()) {
+      node = walk.currentNode;
+      if (left <= node.length) return [node, left];
+      left -= node.length;
+    }
+    return node ? [node, node.length] : [block, 0];
+  };
+  const track = () => {
+    const s = getSelection();
+    if (s.rangeCount && el.contains(s.anchorNode) && el.contains(s.focusNode)) {
+      sel = { anchor: offsetOf(s.anchorNode, s.anchorOffset), focus: offsetOf(s.focusNode, s.focusOffset) };
+    }
+    return sel;
+  };
+  const show = () => {
+    if (document.activeElement !== el) return;
+    getSelection().setBaseAndExtent(...pointAt(sel.anchor), ...pointAt(sel.focus));
+  };
+  const read = () => [...el.childNodes].map((n) => n.textContent + (n._last && n !== el.lastChild ? '\n' : '')).join('');
+
+  /** Draw the text from `a`, keeping the selection. `at` puts it somewhere new. */
+  const draw = (L, z, at) => {
+    if (composing) return;
+    if (at) sel = at; else track();
+    const key = JSON.stringify([a.text, a.spans, a.links, a.bold, a.italic, a.family, z, L.size, L.msize, L.lead, L.lines.map((l) => [l.from, l.dx, l.mdx, l.bl])]);
+    if (key !== drawn || read() !== a.text) {
+      drawn = key;
+      const frag = document.createDocumentFragment();
+      const px = (v) => (v * z) + 'px';
+      L.lines.forEach((ln, i) => {
+        const next = L.lines[i + 1], prev = L.lines[i - 1];
+        const b = document.createElement('div');
+        b.className = 'ln';
+        b._from = ln.from;
+        b._last = !next || next.para !== ln.para;
+        b._to = b._last ? ln.paraEnd : next.from;
+        b._x = ln.dx;
+        b._mark = ln.mdx != null;
+        b._size = L.size;
+        b._end = ln.to;   // where the visible text stops, before the space it wrapped at
+        b.style.height = px(L.lead);
+        b.style.paddingLeft = px(ln.mdx != null ? ln.mdx : ln.dx);
+        if (prev && ln.bl - prev.bl - L.lead > 0.01) b.style.marginTop = px(ln.bl - prev.bl - L.lead);
+        let from = b._from;
+        if (ln.mdx != null) {
+          const m = document.createElement('span');
+          m.className = 'mark';
+          m.textContent = a.text.slice(from, from + 2);
+          m.style.width = px(ln.dx - ln.mdx);
+          m.style.fontSize = px(L.msize);
+          m.style.top = px(BULLET_MID * (L.msize - L.size));
+          b.appendChild(m);
+          from += 2;
+        }
+        if (from < b._to) {
+          for (const r of styleRuns(a, from, b._to)) {
+            const t = document.createElement('span');
+            t.textContent = a.text.slice(r.start, r.end);
+            t.style.font = cssFor({ ...a, bold: r.bold, italic: r.italic, size: L.size * z });
+            t.style.lineHeight = px(L.lead);
+            if (r.link) t.style.color = LINK_COLOR;
+            b.appendChild(t);
+          }
+        }
+        if (b._from === b._to) b.appendChild(document.createElement('br'));
+        frag.appendChild(b);
+      });
+      el.textContent = '';
+      el.appendChild(frag);
+      el.classList.toggle('blank', !a.text);
+    }
+    show();
+    mark(!!at);
+  };
+
+  // The caret and the tint behind its line. They sit beside the element, in the same frame.
+  const caret = document.createElement('div'), band = document.createElement('div');
+  caret.className = 'tcaret';
+  band.className = 'tcaret-line';
+  const mark = (follow) => {
+    const here = document.activeElement === el && !composing;
+    const [node] = here ? pointAt(sel.focus) : [];
+    let b = node;
+    while (b && b.parentNode !== el) b = b.parentNode;
+    const on = !!b && b._x !== undefined;
+    el.classList.toggle('own-caret', on);
+    caret.style.display = on && sel.anchor === sel.focus ? 'block' : 'none';
+    band.style.display = on ? 'block' : 'none';
+    if (!on) return;
+    const z = state.zoom, top = el.offsetTop + b.offsetTop, h = b.offsetHeight;
+    band.style.top = caret.style.top = top + 'px';
+    band.style.height = caret.style.height = h + 'px';
+    // Beside the letters as the browser set them; measured instead when the box is turned.
+    let left = xAt(b, sel.focus) * z;
+    if (!a.rot && !state.pages[state.current].rotation) {
+      const [n, off] = pointAt(sel.focus);
+      const spot = document.createRange();
+      spot.setStart(n, off);
+      const q = spot.getClientRects()[0];
+      if (q) left = q.left - el.getBoundingClientRect().left;
+    }
+    caret.style.left = left + 'px';
+    caret.style.animation = 'none';   // solid while it moves, then blinking
+    void caret.offsetWidth;
+    caret.style.animation = '';
+    if (follow) band.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  };
+  const watch = () => {
+    if (!el.isConnected) { document.removeEventListener('selectionchange', watch); return; }
+    const was = sel;
+    track();
+    if (was.anchor !== sel.anchor || was.focus !== sel.focus || caret.style.display === 'none') mark(false);
+  };
+  document.addEventListener('selectionchange', watch);
+  el.addEventListener('focus', () => mark(false));
+  el.addEventListener('blur', () => mark(false));
+
+  const range = () => { track(); return [Math.min(sel.anchor, sel.focus), Math.max(sel.anchor, sel.focus)]; };
+  const replace = (text) => { const [s, e] = range(); onEdit(s, e - s, text); };
+
+  /** One character on, counting an emoji or an accented letter as one. */
+  const step = (o, dir) => {
+    const t = a.text;
+    if (dir > 0 ? o >= t.length : o <= 0) return o;
+    const near = dir > 0 ? t.slice(o, o + 40) : t.slice(Math.max(0, o - 40), o);
+    const parts = typeof Intl.Segmenter === 'function' ? [...new Intl.Segmenter().segment(near)].map((x) => x.segment) : [...near];
+    return dir > 0 ? o + parts[0].length : o - parts[parts.length - 1].length;
+  };
+  const erase = (type, targets) => {
+    let [s, e] = range();
+    if (s === e) {
+      const back = /Backward$/.test(type), t = a.text;
+      const line = [...el.children].find((b) => s >= b._from && (s < b._to || b._last)) || { _from: 0, _to: t.length };
+      if (/Word/.test(type)) {
+        if (back) s -= t.slice(0, s).match(/(?:[^\S\n]*[^\s]+[^\S\n]*|\s)?$/)[0].length;
+        else e += t.slice(e).match(/^(?:[^\S\n]*[^\s]+|\s)?/)[0].length;
+      } else if (/Line/.test(type)) {
+        if (back) s = s > line._from ? line._from : step(s, -1); else e = e < line._to ? line._to : step(e, 1);
+      } else {
+        // Phone keyboards may name a longer stretch to remove than one character.
+        const t0 = targets && targets[0];
+        const named = t0 && el.contains(t0.startContainer) && el.contains(t0.endContainer)
+          ? [offsetOf(t0.startContainer, t0.startOffset), offsetOf(t0.endContainer, t0.endOffset)] : null;
+        if (named && named[1] - named[0] > 1 && named[0] <= s && named[1] >= s) [s, e] = named;
+        else if (back) s = step(s, -1); else e = step(e, 1);
+      }
+    }
+    if (e > s) onEdit(s, e - s, '');
+  };
+
+  el.addEventListener('beforeinput', (e) => {
+    const t = e.inputType;
+    if (e.isComposing || composing || /Composition/.test(t) || !e.cancelable) return;   // read back afterwards
+    e.preventDefault();
+    const given = () => (e.data != null ? e.data : e.dataTransfer ? e.dataTransfer.getData('text/plain') : '').replace(/\r\n?/g, '\n');
+    if (t === 'insertParagraph' || t === 'insertLineBreak') replace('\n');
+    else if (t === 'insertReplacementText') {
+      const r = e.getTargetRanges()[0];
+      if (r) { const s0 = offsetOf(r.startContainer, r.startOffset); onEdit(s0, offsetOf(r.endContainer, r.endOffset) - s0, given()); }
+    } else if (/^insert/.test(t)) replace(given());
+    else if (/^delete/.test(t)) erase(t, e.getTargetRanges && e.getTargetRanges());
+    else if (t === 'historyUndo') undo();
+    else if (t === 'historyRedo') redo();
+  });
+  el.addEventListener('compositionstart', () => { track(); composing = true; el.classList.add('composing'); el.classList.remove('blank'); });
+  el.addEventListener('compositionend', () => {
+    composing = false;
+    el.classList.remove('composing');
+    track();
+    onRead(read());
+  });
+  el.addEventListener('input', () => { track(); onRead(read()); });
+  el.addEventListener('copy', (e) => { const [s, x] = range(); e.preventDefault(); if (x > s) e.clipboardData.setData('text/plain', a.text.slice(s, x)); });
+  el.addEventListener('cut', (e) => {
+    const [s, x] = range();
+    e.preventDefault();
+    if (x > s) { e.clipboardData.setData('text/plain', a.text.slice(s, x)); onEdit(s, x - s, ''); }
+  });
+  el.addEventListener('paste', (e) => { e.preventDefault(); replace(e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n')); });
+  el.addEventListener('dragstart', (e) => e.preventDefault());
+  el.addEventListener('drop', (e) => e.preventDefault());
+  // The caret keys go by the lines as laid out. A wrapped line ends where the
+  // next begins, and left to the browser the caret would stop there twice.
+  let column = null;   // where Up and Down try to stay
+  const xAt = (b, o) => {
+    const from = b._from + (b._mark ? 2 : 0);
+    return b._x + (o > from ? richWidth(a, from, o, b._size) : 0);
+  };
+  const wordStep = (o, dir) => {
+    const t = a.text;
+    return dir > 0 ? o + t.slice(o).match(/^\s*[^\s]*/)[0].length : o - t.slice(0, o).match(/[^\s]*\s*$/)[0].length;
+  };
+  el.addEventListener('mousedown', () => { column = null; });
+  el.addEventListener('keydown', (e) => {
+    if (composing || e.isComposing) return;
+    const key = e.key.replace(/^Arrow/, '');
+    if (!/^(Left|Right|Up|Down|Home|End)$/.test(key)) { if (!/^(Shift|Control|Alt|Meta)$/.test(e.key)) column = null; return; }
+    const blocks = [...el.children];
+    let b = getSelection().focusNode;
+    while (b && b.parentNode !== el) b = b.parentNode;
+    if (!b || b._x === undefined) return;
+    e.preventDefault();
+    const [s, x] = range(), at = sel.focus, forward = key === 'Right' || key === 'Down' || key === 'End';
+    // Ctrl on Windows and Linux; on a Mac Option steps by word and Command goes to the line's or text's end.
+    const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+    const far = mac ? e.metaKey : e.ctrlKey;
+    let to = at;
+    if (key === 'Left' || key === 'Right') {
+      if (mac && e.metaKey) to = forward ? (b._last ? b._to : b._end) : b._from;
+      else if (mac ? e.altKey : e.ctrlKey) to = wordStep(at, forward ? 1 : -1);
+      else if (!e.shiftKey && s !== x) to = forward ? x : s;
+      else to = step(at, forward ? 1 : -1);
+    } else if (far) to = forward ? a.text.length : 0;
+    else if (key === 'Home') to = b._from + (b._mark && at !== b._from + 2 ? 2 : 0);
+    else if (key === 'End') to = b._last ? b._to : b._end;
+    else {
+      const next = blocks[blocks.indexOf(b) + (forward ? 1 : -1)];
+      if (!next) to = forward ? a.text.length : 0;
+      else {
+        if (column === null) column = xAt(b, at);
+        const end = next._last ? next._to : next._end;
+        to = next._from + (next._mark ? 2 : 0);
+        for (let o = to; o < end;) {
+          const n = step(o, 1);
+          if (n > end || (xAt(next, o) + xAt(next, n)) / 2 > column) break;
+          to = o = n;
+        }
+      }
+    }
+    if (key !== 'Up' && key !== 'Down') column = null;
+    sel = { anchor: e.shiftKey ? sel.anchor : to, focus: to };
+    show();
+    mark(true);
+  });
+
+  Object.defineProperties(el, {
+    value: {
+      get: read,
+      set(text) {
+        el.textContent = '';
+        let from = 0;
+        for (const line of String(text).split('\n')) {
+          const b = document.createElement('div');
+          b.className = 'ln';
+          b.textContent = line;
+          Object.assign(b, { _from: from, _to: from + line.length, _end: from + line.length, _last: true });
+          from += line.length + 1;
+          el.appendChild(b);
+        }
+        drawn = '';
+        sel = { anchor: String(text).length, focus: String(text).length };
+      },
+    },
+    selectionStart: { get: () => range()[0] },
+    selectionEnd: { get: () => range()[1] },
+  });
+  el.setSelectionRange = (s, e) => { column = null; sel = { anchor: s, focus: e }; show(); mark(false); };
+  el.focus = () => { track(); HTMLElement.prototype.focus.call(el); show(); };
+  el.draw = draw;
+  el.extras = [band, caret];
+  /** The offset under a point on the screen, or -1. */
+  el.offsetAt = (x, y) => {
+    let node, off;
+    if (document.caretPositionFromPoint) {
+      const p = document.caretPositionFromPoint(x, y);
+      if (p) { node = p.offsetNode; off = p.offset; }
+    } else if (document.caretRangeFromPoint) {
+      const p = document.caretRangeFromPoint(x, y);
+      if (p) { node = p.startContainer; off = p.startOffset; }
+    }
+    return node && el.contains(node) ? offsetOf(node, off) : -1;
+  };
+  return el;
+}
+
+let lastClick = null;
+document.addEventListener('click', (e) => { lastClick = { x: e.clientX, y: e.clientY, when: performance.now() }; }, true);
+
 function openTextEditor(a, isNew) {
   closeTextEditor();
   const item = state.pages[state.current];
   const snapshot = JSON.stringify(a);
   if (isNew) pristine.set(a, snapshot);
   const bar = $('editTools');
-  const ta = document.createElement('textarea');
-  ta.className = 'tinplace';
-  ta.value = a.text;
-  ta.placeholder = 'Type your text…';
-  ta.spellcheck = false;
-  // The textarea and the rotate handle share a frame that turns with the box.
+  const ta = richInput(a, {
+    onEdit: (at, del, text) => {
+      if (text === '\n' && !del && enterInList(at)) return;
+      if (!text && del === 1 && dropMarker(at + 1)) return;
+      setText(a.text.slice(0, at) + text + a.text.slice(at + del), at + text.length, at + text.length, [{ at, del, ins: text.length }]);
+    },
+    onRead: (text) => { if (text !== a.text) retext(text); changed(); },
+  });
+  // The typing surface and the rotate handle share a frame that turns with the box.
   const frame = document.createElement('div');
   frame.className = 'tframe';
-  frame.appendChild(ta);
+  frame.append(ta.extras[0], ta, ta.extras[1]);
   const rh = document.createElement('div');
   rh.className = 'rot-handle';
   rh.title = 'Drag to rotate (hold Shift for 15° steps)';
@@ -3811,14 +4185,14 @@ function openTextEditor(a, isNew) {
   drawTextHotspots();
   renderSelBar();
 
-  // Match the textarea to layoutEdit(): same size (after shrink-to-fit), the
+  // Match the typing surface to layoutEdit(): same size (after shrink-to-fit), the
   // same line pitch, and the first baseline at the same height in the box.
-  const fit = () => {
+  const fit = (at) => {
     const z = state.zoom;
     const L = layoutEdit(a);
     const s = L.size;
     const asc = cssBaseline(a);
-    const top = a.y + s * 0.82 - (L.lead - s) / 2 - s * asc;
+    const top = a.y + L.lines[0].bl - (L.lead - s) / 2 - s * asc;
     frame.style.left = (a.x * z) + 'px';
     frame.style.top = (a.y * z) + 'px';
     frame.style.width = (a.w * z) + 'px';
@@ -3829,15 +4203,14 @@ function openTextEditor(a, isNew) {
     ta.style.width = (a.w * z) + 'px';
     ta.style.font = cssFor({ ...a, size: s * z });
     ta.style.lineHeight = (L.lead * z) + 'px';
-    ta.style.textAlign = a.align;
     ta.style.color = a.color;
     ta.style.textDecoration = a.underline ? 'underline' : 'none';
-    ta.style.height = '0';
     // Fill the whole box, so the dashed outline follows a dragged corner, not just the text.
     const H = Math.max(a.h, L.height);
-    ta.style.height = Math.max(ta.scrollHeight, L.lead * z, (H - (top - a.y)) * z) + 'px';
+    ta.style.height = Math.max(L.lead * z, (H - (top - a.y)) * z) + 'px';
+    ta.draw(L, z, at);
   };
-  const changed = () => { drawLayer(); fit(); };
+  const changed = (at) => { drawLayer(); fit(at); };
 
   // Toolbar clicks would otherwise take the caret away from the page text.
   const refocus = () => { if (editor && editor.a === a) ta.focus(); };
@@ -3895,23 +4268,29 @@ function openTextEditor(a, isNew) {
     return n;
   };
 
+  function resize(v) {
+    if (a.gaps) a.gaps = a.gaps.map((g) => g * v / a.size);
+    a.size = v;
+    makeRoom();
+  }
+
   function renderBar() {
     bar.textContent = '';
 
     const fam = fontSelect(a.family, (v) => { a.family = v; changed(); renderBar(); refocus(); });
     bar.appendChild(fam);
     number('tb-size', 'Font size (pt)', +a.size.toFixed(2), { min: '4', max: '400', step: '0.5' },
-      (v) => { if (v >= 4 && v <= 400) { a.size = v; return true; } return false; })
+      (v) => { if (v >= 4 && v <= 400) { resize(v); return true; } return false; })
       .setAttribute('list', 'fontSizeList');
     button('A<small>−</small>', 'Smaller font', false, () => {
-      a.size = [...FONT_SIZES].reverse().find((v) => v < a.size - 0.01) || Math.max(4, a.size - 1);
+      resize([...FONT_SIZES].reverse().find((v) => v < a.size - 0.01) || Math.max(4, a.size - 1));
     });
     button('A<small>+</small>', 'Larger font', false, () => {
-      a.size = FONT_SIZES.find((v) => v > a.size + 0.01) || a.size + 4;
+      resize(FONT_SIZES.find((v) => v > a.size + 0.01) || a.size + 4);
     });
     sep();
 
-    const here = styleAt(a, ta.selectionStart);
+    const here = typing || styleOfTyping(ta.selectionStart, ta.selectionEnd - ta.selectionStart);
     button('<b>B</b>', 'Bold (Ctrl+B)', !!here.bold, () => toggleStyle('bold'));
     button('<i>I</i>', 'Italic (Ctrl+I)', !!here.italic, () => toggleStyle('italic'));
     button('<u>U</u>', 'Underline (Ctrl+U)', a.underline, () => { a.underline = !a.underline; });
@@ -3938,7 +4317,7 @@ function openTextEditor(a, isNew) {
     const lead = +(a.leading || 1.2).toFixed(2);
     const opts = spacings.map((v) => [v, v.toFixed(2).replace(/0$/, '') + '×']);
     if (!spacings.includes(lead)) opts.unshift([lead, lead + '× (original)']);
-    select('Line spacing', opts, lead, (v) => { a.leading = +v; });
+    select('Line spacing', opts, lead, (v) => { a.leading = +v; makeRoom(); });
     sep();
 
     const wl = document.createElement('span');
@@ -3975,32 +4354,93 @@ function openTextEditor(a, isNew) {
     button('Done', 'Finish editing (Esc / Ctrl+Enter)', false, () => finish()).classList.add('primary');
   }
 
-  const retext = (text, edits = [spliceBetween(a.text, text)]) => {
-    if (a.links) a.links = mapLinks(a.links, edits);
-    if (a.spans) a.spans = mapLinks(a.spans, edits);
-    a.text = text;
+  // The style picked with nothing selected, waiting for the next thing typed.
+  let typing = null;
+  /** The style text typed over [at, at + del) takes: what it replaces, else what it follows on its line. */
+  const styleOfTyping = (at, del = 0) => {
+    const st = styleAt(a, del || !at || a.text[at - 1] === '\n' ? at : at - 1);
+    return { bold: !!st.bold, italic: !!st.italic };
   };
-  // Bold/italic apply to the selection when there is one, otherwise to the box.
+  /**
+   * Keep each paragraph's own spacing as paragraphs come and go. A new one is
+   * spaced like the one it was started from, and makes the box taller rather
+   * than the text smaller.
+   */
+  const keepGaps = ({ at, del, ins }, text) => {
+    const count = (t) => t.split('\n').length - 1;
+    const added = count(text.slice(at, at + ins)), removed = count(a.text.slice(at, at + del));
+    if (!added && !removed) return;
+    const gaps = a.text.split('\n').map((_, i) => (a.gaps && a.gaps[i]) || 0);
+    const p = count(a.text.slice(0, at));
+    const gap = p ? gaps[p] : gaps[1] || 0;
+    const gone = gaps.splice(p + 1, removed, ...Array(added).fill(gap));
+    if (gaps.some((g) => Math.abs(g) > 0.01)) a.gaps = gaps; else delete a.gaps;
+    if (!a.autoFit || a.cellKey) return;
+    const lead = a.size * (a.leading || 1.2);
+    a.h = Math.max(a.size * 1.06, a.h + added * (lead + gap) - gone.reduce((sum, g) => sum + lead + g, 0));
+  };
+  /** After a change of size or spacing asked for by hand: make room for it instead of shrinking it away. */
+  const makeRoom = () => { if (a.autoFit && !a.cellKey) a.h = layoutEdit({ ...a, autoFit: false }).height; };
+  const retext = (text, edits) => {
+    const one = edits ? edits.length === 1 && edits[0] : spliceBetween(a.text, text);
+    const style = one && one.ins ? typing || styleOfTyping(one.at, one.del) : null;
+    if (a.links) a.links = mapLinks(a.links, edits || [one]);
+    if (a.spans) a.spans = mapLinks(a.spans, edits || [one]);
+    if (one) keepGaps(one, text);
+    a.text = text;
+    typing = null;
+    if (style) {
+      const spans = setStyleRange(a, one.at, one.at + one.ins, style);
+      if (spans.length) a.spans = spans; else delete a.spans;
+    }
+  };
+  // Bold and italic apply to the selection. With none they set the style of
+  // what is typed next, or of the whole box while all of it looks the same.
   const toggleStyle = (key) => {
     const s = ta.selectionStart, e = ta.selectionEnd;
-    if (key === 'underline' || s === e) { a[key] = !a[key]; return; }
-    a.spans = setStyleRange(a, s, e, key, !styleAt(a, s)[key]);
+    if (key === 'underline') { a.underline = !a.underline; return; }
+    if (s === e) {
+      if (!(a.spans && a.spans.length)) { a[key] = !a[key]; return; }
+      const now = typing || styleOfTyping(s);
+      typing = { ...now, [key]: !now[key] };
+      return;
+    }
+    const all = styleRuns(a, s, e).every((r) => r[key]);
+    const spans = setStyleRange(a, s, e, { [key]: !all });
+    if (spans.length) a.spans = spans; else delete a.spans;
   };
-  ta.oninput = () => { retext(ta.value); changed(); };
   // Keeps the bullet and link buttons' on/off state following the caret.
-  ta.addEventListener('keyup', (e) => { if (/^(Arrow|Home|End|Page)/.test(e.key) || e.shiftKey) renderBar(); });
+  ta.addEventListener('keyup', (e) => {
+    if (/^(Arrow|Home|End|Page)/.test(e.key)) typing = null;
+    if (/^(Arrow|Home|End|Page)/.test(e.key) || e.shiftKey) renderBar();
+  });
   ta.addEventListener('mouseup', (e) => {
     const link = (e.ctrlKey || e.metaKey) && ta.selectionStart === ta.selectionEnd && linkAt(a.links, ta.selectionStart);
     if (link) openUrl(link.url);
+    typing = null;
     renderBar();
   });
   const setText = (text, start, end = start, edits) => {
     retext(text, edits);
-    ta.value = text;
-    ta.setSelectionRange(start, end);
-    changed();
+    changed({ anchor: start, focus: end });
     renderBar();
   };
+  /** Enter inside a bullet item starts the next one; on an empty one it ends the list. */
+  function enterInList(at) {
+    const v = a.text, lineStart = v.lastIndexOf('\n', at - 1) + 1, lineEnd = v.indexOf('\n', at);
+    const para = v.slice(lineStart, lineEnd === -1 ? v.length : lineEnd);
+    if (!BULLET_RE.test(para) || at < lineStart + 2) return false;
+    if (para === '• ') setText(v.slice(0, lineStart) + v.slice(lineStart + 2), lineStart);
+    else setText(v.slice(0, at) + '\n• ' + v.slice(at), at + 3);
+    return true;
+  }
+  /** Backspace right after a marker removes the marker, not just the space. */
+  function dropMarker(at) {
+    const v = a.text, lineStart = v.lastIndexOf('\n', at - 1) + 1;
+    if (at !== lineStart + 2 || v.slice(lineStart, at) !== '• ') return false;
+    setText(v.slice(0, lineStart) + v.slice(at), lineStart);
+    return true;
+  }
   function toggleSelection() {
     const r = toggleBullets(ta.value, ta.selectionStart, ta.selectionEnd);
     setText(r.text, r.start, r.end, r.edits);
@@ -4024,28 +4464,9 @@ function openTextEditor(a, isNew) {
   ta.addEventListener('keydown', (e) => {
     e.stopPropagation();
     const mod = e.ctrlKey || e.metaKey;
+    if (e.isComposing) return;
     if (e.key === 'Escape' || (e.key === 'Enter' && mod)) { e.preventDefault(); finish(); return; }
 
-    const v = ta.value, at = ta.selectionStart;
-    const lineStart = v.lastIndexOf('\n', at - 1) + 1;
-    const collapsed = ta.selectionStart === ta.selectionEnd;
-    // Enter inside a bullet item starts the next one; Enter on an empty one ends the list.
-    if (e.key === 'Enter' && !e.shiftKey && collapsed) {
-      const lineEnd = v.indexOf('\n', at);
-      const para = v.slice(lineStart, lineEnd === -1 ? v.length : lineEnd);
-      if (BULLET_RE.test(para)) {
-        e.preventDefault();
-        if (para === '• ') setText(v.slice(0, lineStart) + v.slice(lineStart + 2), lineStart);
-        else setText(v.slice(0, at) + '\n• ' + v.slice(at), at + 3);
-        return;
-      }
-    }
-    // Backspace right after a marker removes the marker, not just the space.
-    if (e.key === 'Backspace' && collapsed && at === lineStart + 2 && v.slice(lineStart, at) === '• ') {
-      e.preventDefault();
-      setText(v.slice(0, lineStart) + v.slice(at), lineStart);
-      return;
-    }
     if (mod && e.shiftKey && (e.key === '*' || e.code === 'Digit8')) {
       e.preventDefault();
       toggleSelection();
@@ -4110,7 +4531,10 @@ function openTextEditor(a, isNew) {
   renderBar();
   fit();
   ta.focus();
-  ta.setSelectionRange(ta.value.length, ta.value.length);
+  // Start typing where the click that opened the box landed, else at the end.
+  const at = !lastClick || performance.now() - lastClick.when > 400 || !a.text ? -1 : ta.offsetAt(lastClick.x, lastClick.y);
+  ta.setSelectionRange(at < 0 ? a.text.length : at, at < 0 ? a.text.length : at);
+  renderBar();
 }
 
 /** Remove an item; an edit box also hands its original lines back. */
@@ -4225,8 +4649,8 @@ function drawLayer() {
       if (a.rot) host.style.transform = `rotate(${a.rot}deg)`;
       el.appendChild(host);
       if (editor && editor.a === a) {
-        // Being typed into: the in-place textarea shows the text, so paint
-        // only the cover, the highlight and link underlines, which a textarea cannot draw.
+        // Being typed into: the typing surface shows the text, so paint
+        // only the cover, the highlight and link underlines, which the typing surface does not draw.
         if (a.highlight) box(0, 0, a.w, H, a.highlight);
         L.lines.forEach((ln) => lineRuns(a, ln, L.size).forEach((r) => {
           if (r.link) box(r.dx, ln.bl + L.size * 0.1, r.w, Math.max(1 / z, L.size * 0.06), LINK_COLOR);
@@ -7765,7 +8189,7 @@ function objVeil(objs) {
   return c;
 }
 
-const ANNO_GEOMETRY = ['x', 'y', 'w', 'h', 'size', 'bl', 'hang', 'paraGap', 'markerW', 'rot'];
+const ANNO_GEOMETRY = ['x', 'y', 'w', 'h', 'size', 'bl', 'hang', 'gaps', 'markerW', 'rot'];
 
 /** Move an added item by the view-space change Mv, which turns by `deg` and scales by `k`. */
 function transformAnno(a, Mv, k = 1, deg = 0) {
@@ -7773,7 +8197,7 @@ function transformAnno(a, Mv, k = 1, deg = 0) {
   const f = annoFrame(a);
   let [cx, cy] = matApply(Mv, f.x + f.w / 2, f.y + f.h / 2);
   if (IN_TEXT_SPACE.has(a.kind)) [cx, cy] = vp0.convertToViewportPoint(...vp1.convertToPdfPoint(cx, cy));
-  if (k !== 1) ANNO_GEOMETRY.slice(2, -1).forEach((p) => { if (Number.isFinite(a[p])) a[p] *= k; });
+  if (k !== 1) ANNO_GEOMETRY.slice(2, -1).forEach((p) => { if (Number.isFinite(a[p])) a[p] *= k; else if (Array.isArray(a[p])) a[p] = a[p].map((v) => v * k); });
   if (deg) a.rot = normDeg((a.rot || 0) + deg);
   const b = annoBox(a);
   a.x = cx - b.w / 2;
